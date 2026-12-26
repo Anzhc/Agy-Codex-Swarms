@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Codex Swarm</title>
+    <script src="/preload.js"></script>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="topbar">
+        <div class="topbar-main">
+          <div class="title-group">
+            <span id="live-dot" class="status-dot dot-idle"></span>
+            <h1 id="swarm-title" class="swarm-title">Codex Swarm</h1>
+            <span id="codex-badge" class="pill">codex</span>
+            <span id="gemini-badge" class="pill hidden"></span>
+          </div>
+        </div>
+        <div id="meta-line" class="meta-line">Loading swarm…</div>
+      </header>
+
+      <section id="quota-strip" class="quota-strip hidden" aria-label="Codex and Gemini quota"></section>
+      <section id="approval-strip" class="approval-strip hidden" aria-label="Pending approvals"></section>
+      <section id="attention-strip" class="attention-strip hidden" aria-label="System alerts"></section>
+      <section id="proposals-strip" class="proposals-strip hidden" aria-label="Pending split proposals"></section>
+      <section id="locks-strip" class="locks-strip hidden" aria-label="Resource locks"></section>
+
+      <nav id="tabs-bar" class="tabs hidden" role="tablist" aria-label="Codex Swarm views">
+        <button class="tab active" data-tab="board" role="tab" aria-selected="true">
+          Board <span id="count-board" class="tab-count">0</span>
+        </button>
+        <button class="tab" data-tab="members" role="tab" aria-selected="false">
+          Members <span id="count-members" class="tab-count">0</span>
+        </button>
+        <button class="tab" data-tab="reports" role="tab" aria-selected="false">
+          Reports <span id="count-reports" class="tab-count">0</span>
+        </button>
+        <button class="tab" data-tab="inspector" role="tab" aria-selected="false">
+          Inspector
+        </button>
+        <button class="tab" data-tab="graph" role="tab" aria-selected="false">
+          Graph
+        </button>
+      </nav>
+
+      <main class="content">
+        <!-- Empty state when THIS conversation has no Codex Swarm yet -->
+        <section id="view-empty" class="empty-state hidden">
+          <div class="empty-card">
+            <h2>No active swarm in this chat</h2>
+            <p class="muted">
+              Ask Gemini to start a swarm, or open Codex Swarms in the sidebar.
+            </p>
+          </div>
+        </section>
+
+        <!-- Board tab -->
+        <section id="view-board" class="view hidden">
+          <div class="toolbar">
+            <input id="board-search" class="input input-sm" type="search" aria-label="Filter board posts" placeholder="Filter by text, worker, or group…" />
+            <label class="sw-switch">
+              <input id="board-follow" type="checkbox" checked />
+              <span class="sw-track" aria-hidden="true"></span>
+              <span>Follow</span>
+            </label>
+          </div>
+          <div id="board-channels" class="channel-bar hidden" role="tablist" aria-label="Board channels"></div>
+          <div class="board-filters-row">
+            <select id="board-from-filter" class="select select-sm" aria-label="Filter by sender">
+              <option value="">From: All</option>
+            </select>
+            <select id="board-to-filter" class="select select-sm" aria-label="Filter by recipient">
+              <option value="">To: All</option>
+            </select>
+            <select id="board-group-filter" class="select select-sm hidden" aria-label="Filter by group">
+              <option value="">All groups</option>
+            </select>
+          </div>
+          <div id="contracts-bar" class="contracts-bar hidden"></div>
+          <div id="board-feed" class="board-feed"></div>
+          <form id="board-composer" class="composer">
+            <div id="composer-target" class="pill hidden" aria-live="polite">
+              <span id="composer-destination"></span>
+              <button type="button" class="icon-btn" data-board-channel="" aria-label="Clear channel filter">×</button>
+            </div>
+            <div id="mention-chips" class="mention-chips"></div>
+            <div class="composer-row">
+              <textarea
+                id="composer-input"
+                class="textarea"
+                rows="2"
+                aria-label="Board message"
+                placeholder="Post a message or tag @worker, @#group, or @all…"
+              ></textarea>
+              <button type="submit" class="btn btn-primary composer-send">Send</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- Members tab -->
+        <section id="view-members" class="view hidden">
+          <div class="toolbar members-toolbar">
+            <div class="members-toolbar-left">
+              <span id="members-summary" class="muted text-sm"></span>
+              <div id="members-status-pills" class="members-status-pills"></div>
+            </div>
+            <div class="members-toolbar-right">
+              <input
+                id="members-search"
+                type="search"
+                class="input input-sm members-search"
+                placeholder="Name, group, or focus…"
+                aria-label="Filter members"
+              />
+              <button
+                id="members-collapse-all"
+                type="button"
+                class="btn btn-ghost btn-sm hidden"
+              >Collapse all</button>
+              <label class="sw-switch">
+                <input id="members-by-group" type="checkbox" checked />
+                <span class="sw-track" aria-hidden="true"></span>
+                <span>By group</span>
+              </label>
+              <label class="sw-switch">
+                <input id="show-killed" type="checkbox" />
+                <span class="sw-track" aria-hidden="true"></span>
+                <span id="show-killed-label">Show killed</span>
+              </label>
+            </div>
+          </div>
+          <div id="members-list" class="members-list"></div>
+        </section>
+
+        <section id="view-reports" class="view hidden">
+          <div class="report-row report-filters">
+            <div class="report-row" role="group" aria-label="Artifact type">
+              <button class="btn btn-sm" data-kind="" aria-pressed="true">All</button>
+              <button class="btn btn-sm" data-kind="image">Images</button>
+              <button class="btn btn-sm" data-kind="video">Videos</button>
+              <button class="btn btn-sm" data-kind="report">Reports</button>
+            </div>
+            <select id="report-tag" class="select select-sm" aria-label="Filter by tag"></select>
+            <select id="report-worker" class="select select-sm" aria-label="Filter by worker"></select>
+            <label class="sw-switch">
+              <input type="checkbox" id="report-latest" checked />
+              <span class="sw-track" aria-hidden="true"></span> Latest per tag
+            </label>
+          </div>
+          <div id="reports-grid" class="reports-grid"></div>
+          <div id="reports-pagination" class="reports-pagination hidden" role="navigation" aria-label="Reports pagination"></div>
+        </section>
+
+        <!-- Inspector tab -->
+        <section id="view-inspector" class="view hidden">
+          <div id="inspector-picker" class="picker-bar"></div>
+          <div id="inspector-body" class="inspector-body"></div>
+        </section>
+
+        <!-- Graph + Scrubbable Timeline tab -->
+        <section id="view-graph" class="view hidden">
+          <div class="replay-bar">
+            <div class="replay-row">
+              <div class="btn-group" role="group" aria-label="Timeline playback">
+                <button id="replay-start" type="button" class="icon-btn" title="Jump to start (Home)" aria-label="Jump to start">
+                  <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 3.5v9"/><path class="fill" d="M12.2 3.8v8.4a.4.4 0 0 1-.62.33L6.2 8.33a.4.4 0 0 1 0-.66l5.38-4.2a.4.4 0 0 1 .62.33z"/></svg>
+                </button>
+                <button id="replay-prev" type="button" class="icon-btn" title="Previous message (←)" aria-label="Previous message">
+                  <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+                </button>
+                <button id="replay-play" type="button" class="icon-btn play" title="Play or pause (Space)" aria-label="Play or pause">
+                  <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path class="fill" d="M5 3.6v8.8a.4.4 0 0 0 .62.34l7-4.4a.4.4 0 0 0 0-.68l-7-4.4A.4.4 0 0 0 5 3.6z"/></svg>
+                </button>
+                <button id="replay-next" type="button" class="icon-btn" title="Next message (→)" aria-label="Next message">
+                  <svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+                </button>
+              </div>
+              <div class="replay-slider-wrap">
+                <div id="replay-landmarks" class="replay-landmarks" aria-hidden="true"></div>
+                <input id="replay-slider" class="replay-slider" type="range" min="0" max="0" value="0" aria-label="Scrub message timeline" />
+              </div>
+              <button id="replay-live" type="button" class="pill-live on" title="Jump to live (End)">
+                <span class="live-pulse" aria-hidden="true"></span>
+                <span>Live</span>
+              </button>
+            </div>
+            <div class="replay-row replay-sub">
+              <span id="replay-counter" class="replay-counter mono">0 / 0</span>
+              <span class="spacer"></span>
+              <label id="graph-show-killed-wrap" class="sw-switch hidden" title="Show killed workers individually">
+                <input id="graph-show-killed" type="checkbox" />
+                <span class="sw-track" aria-hidden="true"></span>
+                <span id="graph-killed-label">Killed</span>
+              </label>
+              <label class="sw-switch" title="Hide idle and killed workers without recent activity">
+                <input id="graph-hide-inactive" type="checkbox" />
+                <span class="sw-track" aria-hidden="true"></span>
+                <span>Hide inactive</span>
+              </label>
+              <label class="sw-switch" title="Connect @all messages to each worker">
+                <input id="graph-expand-all" type="checkbox" />
+                <span class="sw-track" aria-hidden="true"></span>
+                <span>Expand @all</span>
+              </label>
+              <select id="replay-pacing" class="select-ghost" aria-label="Replay pacing" title="Replay pacing">
+                <option value="even" selected>Even</option>
+                <option value="real">Real-time</option>
+              </select>
+              <select id="replay-speed" class="select-ghost" aria-label="Playback speed" title="Playback speed">
+                <option value="0.5">0.5×</option>
+                <option value="1" selected>1×</option>
+                <option value="2">2×</option>
+                <option value="4">4×</option>
+              </select>
+            </div>
+            <div id="graph-group-chips" class="group-filter-chips hidden"></div>
+          </div>
+
+          <div id="graph-stage" class="graph-stage">
+            <canvas id="graph-canvas" class="ng-canvas" aria-label="Swarm graph"></canvas>
+
+            <div class="ng-hud-top">
+              <div class="ng-toolbar" role="toolbar" aria-label="Graph controls">
+                <button id="ng-freeze" type="button" class="ng-btn" title="Nodes stay draggable when frozen">Freeze</button>
+                <button id="ng-reheat" type="button" class="ng-btn">Reset layout</button>
+                <button id="ng-collapse-all" type="button" class="ng-btn hidden">Collapse all</button>
+                <button id="ng-tasks" type="button" class="ng-btn is-on" title="Show or hide task cards">Tasks</button>
+                <span class="ng-sep" aria-hidden="true"></span>
+                <button id="ng-zout" type="button" class="ng-btn mono" title="Zoom out" aria-label="Zoom out">−</button>
+                <button id="ng-fit" type="button" class="ng-btn mono" title="Double-click the background to fit the graph">Fit</button>
+                <button id="ng-zin" type="button" class="ng-btn mono" title="Zoom in" aria-label="Zoom in">+</button>
+                <span id="ng-zoom-pct" class="ng-zoom-pct mono">100%</span>
+                <span class="ng-sep" aria-hidden="true"></span>
+                <input id="graph-search" class="ng-search" type="search" placeholder="Find a worker…" aria-label="Search the graph" />
+              </div>
+              <div id="ng-signals" class="ng-signals hidden"></div>
+            </div>
+
+            <div id="ng-empty" class="ng-empty hidden">No matches.</div>
+            <div id="ng-tooltip" class="ng-tooltip hidden" role="tooltip"></div>
+
+            <div id="ng-legend" class="ng-legend" aria-hidden="true">
+              <span class="legend-item">
+                <svg width="10" height="10" viewBox="-10 -10 20 20" fill="none" stroke="var(--fg)" stroke-width="1.6" stroke-linecap="round"><circle cx="0" cy="0" r="3"/><path d="M-3 1.7V-5.2a3 3 0 0 1 6 0M3 -1.7V5.2a3 3 0 0 1 -6 0" transform="rotate(0)"/><path d="M-3 1.7V-5.2a3 3 0 0 1 6 0M3 -1.7V5.2a3 3 0 0 1 -6 0" transform="rotate(60)"/><path d="M-3 1.7V-5.2a3 3 0 0 1 6 0M3 -1.7V5.2a3 3 0 0 1 -6 0" transform="rotate(120)"/></svg>
+                <span>Codex</span>
+              </span>
+              <span class="legend-item">
+                <svg width="10" height="10" viewBox="-10 -10 20 20" fill="var(--violet)"><path d="M0-9C1.2-1.2 1.2-1.2 9 0 1.2 1.2 1.2 1.2 0 9-1.2 1.2-1.2 1.2-9 0-1.2-1.2-1.2-1.2 0-9Z"/></svg>
+                <span>Gemini</span>
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch" style="background:var(--accent);"></span>
+                <span>@mention</span>
+              </span>
+              <span class="legend-item">
+                <span class="legend-swatch" style="background:#c084fc;"></span>
+                <span>@#group</span>
+              </span>
+              <span class="legend-item">
+                <span class="status-dot dot-working" style="animation:none;box-shadow:none;"></span>
+                <span>working</span>
+              </span>
+              <span class="legend-item">
+                <span class="legend-ring"></span>
+                <span>ctx</span>
+              </span>
+            </div>
+
+            <aside id="ng-detail" class="ng-detail hidden" role="complementary" aria-label="Selected graph item"></aside>
+          </div>
+
+          <div id="replay-resizer" class="replay-resizer hidden" title="Drag to resize message bar" aria-hidden="true"></div>
+          <div id="replay-caption" class="replay-caption hidden"></div>
+        </section>
+      </main>
+
+      <!-- Modal backdrop (Spawn / New Swarm / Assign Group / All Swarms switcher) -->
+      <div id="modal-backdrop" class="modal-backdrop hidden">
+        <div class="modal-card" role="dialog" aria-modal="true">
+          <div class="modal-header">
+            <h3 id="modal-title">Codex Swarm</h3>
+            <button id="modal-close" class="btn btn-ghost btn-sm" aria-label="Close">✕</button>
+          </div>
+          <div id="modal-body" class="modal-body"></div>
+        </div>
+      </div>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

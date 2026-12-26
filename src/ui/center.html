@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Agy-Codex-Swarms</title>
+    <link rel="stylesheet" href="./center.css" />
+  </head>
+  <body>
+    <div class="center-shell">
+      <header class="center-header">
+        <div class="header-left">
+          <div class="title-row">
+            <span id="fleet-dot" class="status-dot dot-idle"></span>
+            <h1>Agy-Codex-Swarms</h1>
+            <span id="codex-pill" class="pill">codex</span>
+            <span id="gemini-pill" class="pill hidden"></span>
+          </div>
+          <p class="subtitle">
+            Command Center
+          </p>
+        </div>
+        <div class="header-right">
+          <nav class="primary-nav" role="tablist" aria-label="Command Center sections">
+            <button type="button" class="pnav-btn active" data-center-view="cards" role="tab" aria-selected="true">Fleet</button>
+            <button type="button" class="pnav-btn" data-center-view="graph" role="tab" aria-selected="false">Global Graph</button>
+            <button type="button" class="pnav-btn" data-center-view="usage" role="tab" aria-selected="false">Usage &amp; Drain</button>
+          </nav>
+          <input id="fleet-search" class="input search-input" type="search" placeholder="Search swarms, workspaces, models…" aria-label="Search fleet" />
+        </div>
+      </header>
+
+      <section id="kpi-strip" class="kpi-grid" aria-label="Fleet summary">
+        <div class="kpi-card">
+          <span class="kpi-label">Active Swarms</span>
+          <strong id="kpi-active-swarms" class="kpi-val">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Working Agents</span>
+          <strong id="kpi-working-agents" class="kpi-val">0</strong>
+        </div>
+        <div class="kpi-card" id="kpi-approvals-card">
+          <span class="kpi-label">Pending Approvals</span>
+          <strong id="kpi-approvals" class="kpi-val">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Total Swarms</span>
+          <strong id="kpi-total-swarms" class="kpi-val">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Fleet Tokens</span>
+          <strong id="kpi-fleet-tokens" class="kpi-val mono">0</strong>
+        </div>
+      </section>
+
+      <section id="quota-panel" class="quota-panel hidden" aria-label="Codex and Gemini quotas"></section>
+
+      <section id="global-approvals" class="approvals-box hidden" aria-label="Pending approvals"></section>
+
+      <div id="fleet-filter-bar" class="filter-bar">
+        <div class="filter-pills" role="tablist">
+          <button class="filter-pill active" data-filter="active">Active <span id="cnt-active" class="cnt">0</span></button>
+          <button class="filter-pill" data-filter="all">All <span id="cnt-all" class="cnt">0</span></button>
+          <button class="filter-pill" data-filter="attention">Attention <span id="cnt-attention" class="cnt">0</span></button>
+          <button class="filter-pill" data-filter="archived">Archived <span id="cnt-archived" class="cnt">0</span></button>
+        </div>
+        <div class="filter-right">
+          <span id="models-summary" class="muted text-xs mono"></span>
+        </div>
+      </div>
+
+      <!-- Global Neural Graph Toolbar -->
+      <div id="global-graph-bar" class="global-graph-bar hidden">
+        <div class="segmented" role="group" aria-label="Global graph layout">
+          <button type="button" class="seg-btn active" data-graph-layout="map" title="All swarms in one graph">Fleet map</button>
+          <button type="button" class="seg-btn" data-graph-layout="grid" title="One graph per swarm">Swarm grid</button>
+        </div>
+        <label class="sw-switch">
+          <input id="gg-show-killed" type="checkbox" />
+          <span class="sw-track" aria-hidden="true"></span>
+          <span>Show killed workers</span>
+        </label>
+        <label class="sw-switch" title="Connect @all posts to each recipient">
+          <input id="gg-expand-all" type="checkbox" />
+          <span class="sw-track" aria-hidden="true"></span>
+          <span>Expand @all</span>
+        </label>
+        <label class="sw-switch">
+          <input id="gg-show-tasks" type="checkbox" checked />
+          <span class="sw-track" aria-hidden="true"></span>
+          <span>Task cards</span>
+        </label>
+        <div class="graph-legend" style="margin-left:auto;">
+          <span class="legend-item">
+            <svg width="11" height="11" viewBox="-10 -10 20 20" fill="none" stroke="var(--fg)" stroke-width="1.65" stroke-linecap="round"><circle cx="0" cy="0" r="2.8"/><path d="M-2.8 1.6V-5a2.8 2.8 0 0 1 5.6 0M2.8 -1.6V5a2.8 2.8 0 0 1 -5.6 0" transform="rotate(0)"/><path d="M-2.8 1.6V-5a2.8 2.8 0 0 1 5.6 0M2.8 -1.6V5a2.8 2.8 0 0 1 -5.6 0" transform="rotate(60)"/><path d="M-2.8 1.6V-5a2.8 2.8 0 0 1 5.6 0M2.8 -1.6V5a2.8 2.8 0 0 1 -5.6 0" transform="rotate(120)"/></svg>
+            <span>Codex</span>
+          </span>
+          <span class="legend-item">
+            <svg width="11" height="11" viewBox="-10 -10 20 20" fill="var(--violet)"><path d="M0-9C1.2-1.2 1.2-1.2 9 0 1.2 1.2 1.2 1.2 0 9-1.2 1.2-1.2 1.2-9 0-1.2-1.2-1.2-1.2 0-9Z"/></svg>
+            <span>Gemini</span>
+          </span>
+          <span class="legend-item">
+            <span class="legend-swatch" style="background:var(--gold);"></span>
+            <span>Coordinator / Lead</span>
+          </span>
+          <span class="legend-item">
+            <span class="legend-swatch" style="background:var(--accent);"></span>
+            <span>@mention</span>
+          </span>
+          <span class="legend-item">
+            <span class="legend-swatch" style="background:#c084fc;"></span>
+            <span>@#group</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- View 1: Fleet Cards -->
+      <main id="fleet-list" class="fleet-list"></main>
+
+      <!-- View 2: Global Neural Graph (Persistent Fleet Map stage + Grid container) -->
+      <section id="global-graph-view" class="global-graph-view hidden">
+        <div id="fleet-graph-stage" class="ng-stage fleet-ng-stage">
+          <canvas id="fleet-graph-canvas" class="ng-canvas" aria-label="Fleet graph"></canvas>
+          <div class="ng-hud-top">
+            <div class="ng-toolbar" role="toolbar" aria-label="Fleet graph controls">
+              <button id="fg-freeze" type="button" class="ng-btn" title="Nodes stay draggable when frozen">Freeze</button>
+              <button id="fg-reheat" type="button" class="ng-btn">Reset layout</button>
+              <button id="fg-collapse-all" type="button" class="ng-btn">Collapse all</button>
+              <span class="ng-sep" aria-hidden="true"></span>
+              <button id="fg-zout" type="button" class="ng-btn mono" title="Zoom out" aria-label="Zoom out">−</button>
+              <button id="fg-fit" type="button" class="ng-btn mono" title="Fit to view (double-click the background)">Fit</button>
+              <button id="fg-zin" type="button" class="ng-btn mono" title="Zoom in" aria-label="Zoom in">+</button>
+              <span id="fg-zoom-pct" class="ng-zoom-pct mono">100%</span>
+              <span class="ng-sep" aria-hidden="true"></span>
+              <input id="fg-search" class="ng-search" type="search" placeholder="Find @agent or swarm…" aria-label="Find an agent or swarm" />
+            </div>
+          </div>
+          <div id="fg-empty" class="ng-empty hidden">No matching swarms.</div>
+          <div id="fg-tooltip" class="ng-tooltip hidden" role="tooltip"></div>
+          <aside id="fg-detail" class="ng-detail hidden" role="complementary" aria-label="Fleet graph details"></aside>
+        </div>
+        <div id="global-graph-grid" class="graph-grid hidden"></div>
+      </section>
+
+      <!-- View 3: Usage, Tokens & Historical Drain Analytics -->
+      <section id="usage-view" class="usage-view hidden" aria-label="Usage and quota"></section>
+
+      <!-- Slide-over Peek Drawer (Modernized Full-Parity Swarm Inspector) -->
+      <div id="drawer-backdrop" class="drawer-backdrop hidden">
+        <aside id="drawer-panel" class="drawer" role="dialog" aria-modal="true" aria-label="Swarm overview">
+          <div class="drawer-header">
+            <div class="drawer-title-col">
+              <div class="title-row">
+                <span id="drawer-dot" class="status-dot dot-idle"></span>
+                <h2 id="drawer-title">Swarm</h2>
+              </div>
+              <div id="drawer-meta" class="muted text-xs mono"></div>
+            </div>
+            <div class="drawer-head-actions">
+              <button id="drawer-expand" type="button" class="btn btn-ghost btn-sm" title="Expand or shrink panel">⤢</button>
+              <button id="drawer-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close">✕</button>
+            </div>
+          </div>
+          <div id="drawer-conv-banner" class="conv-banner hidden"></div>
+          <div id="drawer-locks-strip" class="locks-strip" aria-label="Resource locks"></div>
+          <div class="drawer-tabs">
+            <button class="dtab active" data-dtab="board">Board <span id="dtab-cnt-board" class="tab-cnt"></span></button>
+            <button class="dtab" data-dtab="members">Members <span id="dtab-cnt-members" class="tab-cnt"></span></button>
+            <button class="dtab" data-dtab="reports">Reports <span id="dtab-cnt-reports" class="tab-cnt"></span></button>
+            <button class="dtab" data-dtab="graph">Graph</button>
+            <button class="dtab" data-dtab="worker">Inspector</button>
+          </div>
+
+          <!-- Standard scrollable tab body (Board / Members / Reports / Inspector) -->
+          <div id="drawer-body" class="drawer-body"></div>
+
+          <!-- Persistent Neural Graph + Replay Pane inside Drawer (zero scrub flicker!) -->
+          <div id="drawer-graph-pane" class="drawer-graph-pane hidden">
+            <div class="drawer-replay">
+              <div class="drawer-replay-row">
+                <div style="display:inline-flex;gap:2px;">
+                  <button id="dr-start" type="button" class="icon-btn" data-dr-act="start" title="Jump to start">
+                    <svg class="ic" viewBox="0 0 16 16"><path d="M4 3.5v9"/><path class="fill" d="M12.2 3.8v8.4a.4.4 0 0 1-.62.33L6.2 8.33a.4.4 0 0 1 0-.66l5.38-4.2a.4.4 0 0 1 .62.33z"/></svg>
+                  </button>
+                  <button id="dr-prev" type="button" class="icon-btn" data-dr-act="prev" title="Previous message">
+                    <svg class="ic" viewBox="0 0 16 16"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg>
+                  </button>
+                  <button id="dr-play" type="button" class="icon-btn play" data-dr-act="play" title="Play or pause replay">
+                    <svg class="ic" viewBox="0 0 16 16"><path class="fill" d="M5 3.6v8.8a.4.4 0 0 0 .62.34l7-4.4a.4.4 0 0 0 0-.68l-7-4.4A.4.4 0 0 0 5 3.6z"/></svg>
+                  </button>
+                  <button id="dr-next" type="button" class="icon-btn" data-dr-act="next" title="Next message">
+                    <svg class="ic" viewBox="0 0 16 16"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+                  </button>
+                </div>
+                <input id="dr-slider" class="drawer-slider" type="range" min="0" max="0" value="0" aria-label="Message timeline" />
+                <button id="dr-live" type="button" class="pill-live on" data-dr-act="live">
+                  <span class="live-pulse"></span><span>Live</span>
+                </button>
+              </div>
+              <div class="drawer-replay-row" style="justify-content:space-between;">
+                <span id="dr-counter" class="mono text-xs muted">0 / 0</span>
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <label class="sw-switch">
+                    <input id="dr-show-killed" type="checkbox" />
+                    <span class="sw-track" aria-hidden="true"></span>
+                    <span id="dr-killed-lbl">Killed</span>
+                  </label>
+                  <label class="sw-switch">
+                    <input id="dr-hide-inactive" type="checkbox" />
+                    <span class="sw-track" aria-hidden="true"></span>
+                    <span>Hide inactive</span>
+                  </label>
+                  <label class="sw-switch" title="Connect @all posts to each recipient">
+                    <input id="dr-expand-all" type="checkbox" />
+                    <span class="sw-track" aria-hidden="true"></span>
+                    <span>Expand @all</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div id="drawer-graph-stage" class="ng-stage drawer-ng-stage">
+              <canvas id="drawer-graph-canvas" class="ng-canvas" aria-label="Swarm graph"></canvas>
+              <div class="ng-hud-top">
+                <div class="ng-toolbar" role="toolbar" aria-label="Swarm graph controls">
+                  <button id="dg-freeze" type="button" class="ng-btn" title="Nodes stay draggable when frozen">Freeze</button>
+                  <button id="dg-reheat" type="button" class="ng-btn">Reset layout</button>
+                  <button id="dg-collapse-all" type="button" class="ng-btn hidden">Collapse all</button>
+                  <button id="dg-tasks" type="button" class="ng-btn is-on" title="Show or hide task cards">Tasks</button>
+                  <span class="ng-sep" aria-hidden="true"></span>
+                  <button id="dg-zout" type="button" class="ng-btn mono" title="Zoom out" aria-label="Zoom out">−</button>
+                  <button id="dg-fit" type="button" class="ng-btn mono" title="Fit to view (double-click the background)">Fit</button>
+                  <button id="dg-zin" type="button" class="ng-btn mono" title="Zoom in" aria-label="Zoom in">+</button>
+                  <span id="dg-zoom-pct" class="ng-zoom-pct mono">100%</span>
+                  <span class="ng-sep" aria-hidden="true"></span>
+                  <input id="dg-search" class="ng-search" type="search" placeholder="Find @agent…" aria-label="Find an agent" />
+                </div>
+              </div>
+              <div id="dg-empty" class="ng-empty hidden">No matching nodes.</div>
+              <div id="dg-tooltip" class="ng-tooltip hidden" role="tooltip"></div>
+              <aside id="dg-detail" class="ng-detail hidden" role="complementary" aria-label="Swarm graph details"></aside>
+            </div>
+
+            <div id="dr-caption" class="dr-caption hidden"></div>
+          </div>
+        </aside>
+      </div>
+
+      <!-- Wide Markdown Document / Image Preview Modal -->
+      <div id="doc-modal-backdrop" class="doc-modal-backdrop hidden">
+        <div class="doc-modal" role="dialog" aria-modal="true" aria-label="Document preview">
+          <div class="doc-modal-head">
+            <div style="min-width:0;flex:1;">
+              <h3 id="doc-modal-title" style="margin:0;font-size:14px;">Report</h3>
+              <div id="doc-modal-meta" class="muted text-xs mono"></div>
+            </div>
+            <button id="doc-modal-close" type="button" class="btn btn-ghost btn-sm" aria-label="Close preview">✕</button>
+          </div>
+          <div id="doc-modal-body" class="doc-modal-body"></div>
+        </div>
+      </div>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+    </div>
+
+    <script type="module" src="./center.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,30 @@
+{
+  "name": "agy-codex-swarms",
+  "version": "1.0.0",
+  "description": "Agy-Codex-Swarms — Swarm coordination harness for Gemini (Antigravity) orchestrating OpenAI Codex sub-agents with a native Antigravity side-pane UI and Command Center.",
+  "license": "SEE LICENSE IN LICENSE",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run build:ui && npm run build:server",
+    "build:ui": "node scripts/build-ui.mjs",
+    "build:server": "esbuild src/server/index.ts src/server/worker-bridge-mcp.ts src/server/wait-watcher.ts src/server/worktree-worker.ts --bundle --platform=node --target=node22 --format=esm --outdir=dist/server --out-extension:.js=.mjs --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\"",
+    "typecheck": "tsc --noEmit",
+    "install:plugin": "node scripts/install-plugin.mjs",
+    "test": "tsx --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

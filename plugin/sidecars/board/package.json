@@ -1,0 +1,6 @@
+{
+  "name": "agy-codex-swarms-board",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Per-conversation Codex Swarm sidecar UI for Antigravity"
+}
