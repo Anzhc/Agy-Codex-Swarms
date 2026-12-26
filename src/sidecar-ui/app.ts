@@ -463,7 +463,13 @@ const MEDIA_TIMEOUT_MS = 30_000;
 const REPLAY_STATES_CHUNK = 200;
 const MAX_CONCURRENT_ARTIFACT_IMAGES = 2;
 const MAX_CONCURRENT_ARTIFACT_TEXT = 2;
+const MAX_INLINE_TEXT_PREVIEW_BYTES = 256 * 1024;
+const MAX_INLINE_RENDER_CHARS = 262_144;
+const IMAGE_CHUNK_BYTES = 1024 * 1024;
+const IMAGE_CHUNK_THRESHOLD_BYTES = 2 * 1024 * 1024;
+const MAX_INLINE_IMAGE_PREVIEW_BYTES = 25 * 1024 * 1024;
 const MAX_CACHED_IMAGE_BLOBS = 160;
+const MAX_CACHED_FULL_IMAGES = 2; // One comparison pair, separate from the thumbnail cache.
 const MAX_CACHED_VIDEO_BLOBS = 2;
 const VIDEO_CHUNK_BYTES = 1024 * 1024; // 1 MiB sequential chunks read cleanly to EOF (zero socket leaks)
 const MAX_INLINE_VIDEO_PREVIEW_BYTES = 35 * 1024 * 1024; // 35 MiB hard inline sidebar preview ceiling
@@ -4514,7 +4520,17 @@ function renderReplayCaption(swarm: Swarm, currentMsg: BoardMessage | null, rost
 let contractsOpen = false;
 let reportKind = '';
 let reportsPage = 1;
-const loadedReportTextCache = new Map<string, string>();
+
+interface ArtifactTextPreview {
+  text: string | null;
+  truncated: boolean;
+  binary: boolean;
+  sizeBytes: number;
+  returnedBytes: number;
+  summary: string;
+}
+
+const loadedReportTextCache = new Map<string, ArtifactTextPreview>();
 
 const TEXT_DOC_EXT_RE = /\.(?:md|markdown|txt|json|jsonl|yaml|yml|toml|csv|tsv|log|ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|c|cpp|h|hpp|cs|wgsl|glsl|hlsl|html|css|scss|xml|sql|sh|bash|ps1|ini|cfg|env)$/i;
 const MARKDOWN_EXT_RE = /\.(?:md|markdown|mdx|txt)$/i;
@@ -4731,7 +4747,9 @@ function artifactUrl(id: string, thumb = false): string {
 }
 
 const artifactImageBlobCache = new Map<string, string>();
-const artifactImageInFlight = new Map<string, Promise<string | null>>();
+const fullImageBlobCache = new Map<string, string>();
+type ImagePreview = string | { tooLarge: number } | null;
+const artifactImageInFlight = new Map<string, { job: Promise<ImagePreview>; targets: Set<HTMLImageElement> }>();
 const artifactImageQueue: Array<() => void> = [];
 let activeArtifactImageFetches = 0;
 const artifactTextQueue: Array<() => void> = [];
@@ -4745,9 +4763,12 @@ function clearArtifactMediaCaches(): void {
   activeVideoLoadToken += 1;
   for (const url of artifactImageBlobCache.values()) URL.revokeObjectURL(url);
   artifactImageBlobCache.clear();
+  for (const url of fullImageBlobCache.values()) URL.revokeObjectURL(url);
+  fullImageBlobCache.clear();
   for (const url of artifactVideoBlobCache.values()) URL.revokeObjectURL(url);
   artifactVideoBlobCache.clear();
   artifactImageInFlight.clear();
+  loadedReportTextCache.clear();
 }
 
 function releaseVideos(root: ParentNode | null | undefined): void {
@@ -4787,16 +4808,80 @@ function runBoundedTask<T>(
   });
 }
 
-function fetchArtifactBlobUrl(url: string): Promise<string | null> {
-  const cached = artifactImageBlobCache.get(url);
+async function readArtifactImage(
+  url: string,
+  thumb: boolean,
+  artifact: SwarmArtifact | undefined,
+  isStillWanted: () => boolean,
+): Promise<Blob | { tooLarge: number } | null> {
+  let totalSize = artifact?.sizeBytes || 0;
+  if (thumb || totalSize <= IMAGE_CHUNK_THRESHOLD_BYTES) {
+    const res = await sidecarFetch(url, { method: 'GET' }, MEDIA_TIMEOUT_MS);
+    if (res.status !== 413 || thumb) {
+      const blob = await res.blob();
+      if (!res.ok || !isStillWanted()) return null;
+      return blob.size > MAX_INLINE_IMAGE_PREVIEW_BYTES ? { tooLarge: blob.size } : blob;
+    }
+    // Some sidecar bridges omit custom headers. Drain the error before retrying.
+    const body = await res.text();
+    if (!isStillWanted()) return null;
+    totalSize = Number(res.headers.get('x-artifact-size')) || 0;
+    if (!totalSize && body) {
+      try { totalSize = Number(JSON.parse(body).sizeBytes) || 0; } catch { /* First range supplies the size. */ }
+    }
+  }
+  if (totalSize > MAX_INLINE_IMAGE_PREVIEW_BYTES) return { tooLarge: totalSize };
+
+  const chunks: ArrayBuffer[] = [];
+  let mimeType = artifact?.mimeType || 'image/png';
+  let offset = 0;
+  while (!totalSize || offset < totalSize) {
+    const end = Math.min(totalSize || Infinity, offset + IMAGE_CHUNK_BYTES) - 1;
+    const range = `bytes=${offset}-${end}`;
+    const chunkUrl = `${url}${url.includes('?') ? '&' : '?'}range=${encodeURIComponent(range)}`;
+    const res = await sidecarFetch(chunkUrl, { method: 'GET', headers: { Range: range } }, MEDIA_TIMEOUT_MS);
+    // Never abandon a live response, even on an error, version change or modal close.
+    const buf = await res.arrayBuffer();
+    if (!isStillWanted() || !res.ok || !buf.byteLength) return null;
+    const ct = res.headers.get('content-type');
+    if (ct?.startsWith('image/')) mimeType = ct.split(';')[0].trim();
+    const info = parseContentRangeTotal(res.headers.get('content-range'));
+    if (res.status === 200 && offset === 0) {
+      totalSize = buf.byteLength;
+    } else {
+      if (res.status !== 206 || !info || info.start !== offset || info.end > end ||
+          info.end + 1 !== offset + buf.byteLength || info.end >= info.total ||
+          (offset > 0 && totalSize !== info.total)) return null;
+      totalSize = info.total;
+    }
+    if (totalSize > MAX_INLINE_IMAGE_PREVIEW_BYTES) return { tooLarge: totalSize };
+    chunks.push(buf);
+    offset += buf.byteLength;
+  }
+  return new Blob(chunks, { type: mimeType });
+}
+
+function fetchArtifactBlobUrl(url: string, img: HTMLImageElement, artifact?: SwarmArtifact): Promise<ImagePreview> {
+  const thumb = new URLSearchParams(url.split('?')[1]).get('thumb') === '1';
+  if (!thumb && artifact?.sizeBytes && artifact.sizeBytes > MAX_INLINE_IMAGE_PREVIEW_BYTES) {
+    return Promise.resolve({ tooLarge: artifact.sizeBytes });
+  }
+  const cache = thumb ? artifactImageBlobCache : fullImageBlobCache;
+  const cached = cache.get(url);
   if (cached) {
-    artifactImageBlobCache.delete(url);
-    artifactImageBlobCache.set(url, cached);
+    cache.delete(url);
+    cache.set(url, cached);
     return Promise.resolve(cached);
   }
   const existing = artifactImageInFlight.get(url);
-  if (existing) return existing;
+  if (existing) {
+    existing.targets.add(img);
+    return existing.job;
+  }
   const gen = mediaGeneration;
+  const targets = new Set([img]);
+  const isStillWanted = () => gen === mediaGeneration &&
+    [...targets].some((target) => target.isConnected && target.dataset.artifactSrc === url);
   const job = runBoundedTask(
     artifactImageQueue,
     () => activeArtifactImageFetches,
@@ -4804,44 +4889,47 @@ function fetchArtifactBlobUrl(url: string): Promise<string | null> {
     MAX_CONCURRENT_ARTIFACT_IMAGES,
     async () => {
       try {
-        const res = await sidecarFetch(url, { method: 'GET' }, MEDIA_TIMEOUT_MS);
-        if (!res.ok) return null;
-        const blob = await res.blob();
-        if (gen !== mediaGeneration) return null;
+        if (!isStillWanted()) return null;
+        const blob = await readArtifactImage(url, thumb, artifact, isStillWanted);
+        if (!blob || !isStillWanted()) return null;
+        if ('tooLarge' in blob) return blob;
         const objectUrl = URL.createObjectURL(blob);
-        if (artifactImageBlobCache.size >= MAX_CACHED_IMAGE_BLOBS) {
-          const oldest = artifactImageBlobCache.entries().next().value;
+        if (cache.size >= (thumb ? MAX_CACHED_IMAGE_BLOBS : MAX_CACHED_FULL_IMAGES)) {
+          const oldest = cache.entries().next().value;
           if (oldest) {
-            artifactImageBlobCache.delete(oldest[0]);
+            cache.delete(oldest[0]);
             URL.revokeObjectURL(oldest[1]);
           }
         }
-        artifactImageBlobCache.set(url, objectUrl);
+        cache.set(url, objectUrl);
         return objectUrl;
       } catch {
         return null;
       }
     },
   ).finally(() => {
-    artifactImageInFlight.delete(url);
+    if (artifactImageInFlight.get(url)?.targets === targets) artifactImageInFlight.delete(url);
   });
-  artifactImageInFlight.set(url, job);
+  artifactImageInFlight.set(url, { job, targets });
   return job;
 }
 
-function loadArtifactImageInto(img: HTMLImageElement, url: string): void {
-  const cached = artifactImageBlobCache.get(url);
-  if (cached) {
-    img.src = cached;
-    img.classList.add('is-loaded');
-    return;
+function loadArtifactImageInto(img: HTMLImageElement, url: string, artifact?: SwarmArtifact, notice?: HTMLElement): void {
+  notice?.replaceChildren();
+  if (img.dataset.artifactSrc !== url) {
+    img.removeAttribute('src');
+    img.classList.remove('is-loaded');
   }
   img.dataset.artifactSrc = url;
-  void fetchArtifactBlobUrl(url).then((objectUrl) => {
+  void fetchArtifactBlobUrl(url, img, artifact).then((result) => {
     if (!img.isConnected || img.dataset.artifactSrc !== url) return;
-    if (objectUrl) {
-      img.src = objectUrl;
+    if (typeof result === 'string') {
+      img.src = result;
       img.classList.add('is-loaded');
+    } else if (artifact) {
+      const message = result ? `Image too large to preview (${fmtMediaBytes(result.tooLarge)})` : 'Image preview unavailable';
+      if (notice) notice.innerHTML = artifactNotice(artifact, `${img.alt} · ${message}`);
+      else img.outerHTML = artifactNotice(artifact, message);
     }
   });
 }
@@ -5036,18 +5124,22 @@ function renderAttachment(item: BoardAttachment): string {
 }
 
 function formattedReport(text: string, copyButtons = false): string {
+  text = text.slice(0, MAX_INLINE_RENDER_CHARS);
   if (!text.trim()) return '';
   return renderChatMarkdown(text, { seqAttr: 'data-jump-seq', copyButtons });
 }
 
 function renderDocumentContent(content: string, a: SwarmArtifact, mode: 'rendered' | 'raw'): string {
+  content = content.slice(0, MAX_INLINE_RENDER_CHARS);
   if (!content.trim()) return '<p class="muted">No text to display.</p>';
   if (mode === 'raw') {
     return `<pre class="doc-raw-pre"><code>${esc(content)}</code></pre>`;
   }
   if (!isMarkdownArtifact(a)) {
     const lang = codeLangForArtifact(a);
-    return renderChatMarkdown(`\`\`\`${lang}\n${content}\n\`\`\``, { seqAttr: 'data-jump-seq', copyButtons: true });
+    return `<div class="ic-code-wrap"><div class="ic-code-bar"><span class="ic-code-lang">${esc(lang)}</span>` +
+      `<button type="button" class="ic-copy-btn" data-copy-code="1">Copy</button></div>` +
+      `<pre class="ic-code-pre"><code>${esc(content)}</code></pre></div>`;
   }
   return renderChatMarkdown(content, { seqAttr: 'data-jump-seq', copyButtons: true });
 }
@@ -5100,11 +5192,38 @@ function mediaPreview(a: SwarmArtifact, expanded = false): string {
   return '';
 }
 
+function artifactPathActions(a: SwarmArtifact): string {
+  if (!a.sourcePath) return '';
+  return `<button type="button" class="btn btn-sm" data-open-file="${esc(a.sourcePath)}">Open in editor</button>
+    ${actionButton('copy', a.id, 'Copy path')}`;
+}
+
+function artifactNotice(a: SwarmArtifact, message: string): string {
+  return `<div class="artifact-notice"><strong>${esc(message)}</strong>${artifactPathActions(a)}</div>`;
+}
+
+function binaryFileNotice(a: SwarmArtifact, sizeBytes = a.sizeBytes): string {
+  return artifactNotice(a, ['Archive / binary file', fmtMediaBytes(sizeBytes)].filter(Boolean).join(' · '));
+}
+
+function reportCardBody(a: SwarmArtifact, canReadDoc: boolean): string {
+  if (a.summary?.trim()) {
+    return `<div class="report-text ic-md preview">${formattedReport(a.summary)}</div>`;
+  }
+  if (a.kind === 'image' || a.kind === 'video') return '';
+  const ext = /\.([a-z0-9]+)$/i.exec(a.sourcePath || a.storedFilename || '')?.[1];
+  const label = [ext?.toUpperCase() || a.kind.toUpperCase(), fmtMediaBytes(a.sizeBytes)].filter(Boolean).join(' · ');
+  const hint = canReadDoc ? 'Expand to preview' : a.sourcePath ? 'Open in editor' : 'Binary file';
+  return `<div class="muted text-sm">${esc(label)} — ${hint}</div>`;
+}
+
 function renderCard(card: HTMLElement, a: SwarmArtifact): void {
   const versions = versionsFor(a);
   const compare = a.kind === 'image' && (a.compareTo || versions.filter(v => v.kind === 'image').length > 1);
   const canReadDoc = isTextDocumentArtifact(a);
-  const canOpenRaw = Boolean(a.sourcePath || a.storedFilename || a.kind === 'video' || a.summary);
+  const binary = a.kind === 'file' && !canReadDoc;
+  const canOpenRaw = Boolean(binary || a.sourcePath || a.storedFilename || a.kind === 'video' || a.summary);
+  const rawLabel = binary ? (a.sourcePath ? 'Open in editor' : 'Details') : 'Open raw';
   card.innerHTML = `<div class="report-row"><button type="button" class="report-title-btn" data-report-action="expand" data-key="${esc(a.id)}"><strong>${esc(a.title)}</strong></button><span class="pill pill-accent">${esc(a.kind)}</span>
       ${a.flagged ? '<span class="pill pill-warn">Flagged</span>' : ''}
       ${a.tag ? `<span class="pill">#${esc(a.tag)}</span>` : ''}</div>
@@ -5113,20 +5232,21 @@ function renderCard(card: HTMLElement, a: SwarmArtifact): void {
     ${a.tag ? `<div class="report-row">${versions.map(v => actionButton('version', v.id, 'v' + v.version, v.id === a.id ? 'btn-primary' : '')).join('')}</div>` : ''}
     ${mediaPreview(a)}
     <div class="report-row">${metrics(a)}</div>
-    <div class="report-text ic-md preview">${formattedReport(a.summary || '', false)}</div>
+    ${reportCardBody(a, canReadDoc)}
     <div class="report-row">
       ${compare ? actionButton('compare', a.id, 'Compare', 'btn-primary') : ''}
-      ${canReadDoc ? actionButton('expand', a.id, 'Expand') : ''}
+      ${canReadDoc ? actionButton('expand', a.id, 'Expand', a.summaryTruncated ? 'btn-primary' : '') : ''}
       ${actionButton('flag', a.id, 'Flag')}
       ${a.sourcePath ? actionButton('copy', a.id, 'Copy path') : ''}
-      ${canOpenRaw ? actionButton('open-raw', a.id, 'Open raw') : ''}
+      ${canOpenRaw ? actionButton('open-raw', a.id, rawLabel) : ''}
     </div>`;
   hydrateArtifactImages(card);
-  loadReportBody(card, a);
 }
 
-async function fetchArtifactText(a: SwarmArtifact): Promise<string | null> {
-  if (!(a.sourcePath || a.storedFilename)) return a.summary || '';
+async function fetchArtifactText(a: SwarmArtifact): Promise<ArtifactTextPreview | null> {
+  const swarmId = state.snapshot?.swarm?.id;
+  if (!swarmId || !isTextDocumentArtifact(a)) return null;
+  const gen = mediaGeneration;
   const cached = loadedReportTextCache.get(a.id);
   if (cached !== undefined) return cached;
   return runBoundedTask(
@@ -5135,13 +5255,22 @@ async function fetchArtifactText(a: SwarmArtifact): Promise<string | null> {
     (n) => { activeArtifactTextFetches = n; },
     MAX_CONCURRENT_ARTIFACT_TEXT,
     async () => {
+      if (gen !== mediaGeneration) return null;
       const hit = loadedReportTextCache.get(a.id);
       if (hit !== undefined) return hit;
       try {
-        const res = await sidecarFetch(artifactUrl(a.id), { method: 'GET' }, API_TIMEOUT_MS);
-        if (!res.ok) return null;
-        const content = await res.text();
-        const resolved = content || a.summary || '';
+        const url = `/api/artifact-text?swarmId=${encodeURIComponent(swarmId)}&id=${encodeURIComponent(a.id)}&maxBytes=${MAX_INLINE_TEXT_PREVIEW_BYTES}`;
+        const res = await sidecarFetch(url, { method: 'GET' }, API_TIMEOUT_MS);
+        const data = await res.json() as ArtifactTextPreview;
+        if (!res.ok || gen !== mediaGeneration) return null;
+        const resolved: ArtifactTextPreview = {
+          text: data.text?.slice(0, MAX_INLINE_RENDER_CHARS) ?? null,
+          truncated: data.truncated,
+          binary: data.binary,
+          sizeBytes: data.sizeBytes,
+          returnedBytes: data.returnedBytes,
+          summary: data.summary?.slice(0, MAX_INLINE_RENDER_CHARS) ?? '',
+        };
         if (loadedReportTextCache.size >= 100) {
           const oldest = loadedReportTextCache.keys().next().value;
           if (oldest !== undefined) loadedReportTextCache.delete(oldest);
@@ -5153,21 +5282,6 @@ async function fetchArtifactText(a: SwarmArtifact): Promise<string | null> {
       }
     },
   );
-}
-
-function loadReportBody(container: HTMLElement, a: SwarmArtifact): void {
-  if (!isTextDocumentArtifact(a) || !(a.sourcePath || a.storedFilename)) return;
-  const body = container.querySelector<HTMLElement>('.report-text');
-  if (!body) return;
-  if (body.classList.contains('preview') && a.summary) return;
-  void fetchArtifactText(a).then((content) => {
-    if (!body.isConnected) return;
-    if (content === null) {
-      body.innerHTML = `${formattedReport(a.summary || '', false)}<p class="muted text-sm" style="margin-top:8px;">Report file unavailable.</p>`;
-      return;
-    }
-    body.innerHTML = renderDocumentContent(content, a, 'rendered');
-  });
 }
 
 function buildReportPageNumbers(current: number, total: number): Array<number | 'ellipsis'> {
@@ -5275,12 +5389,14 @@ function renderReports(): void {
 function openReportModal(initialArtifact: SwarmArtifact, initialMode: 'rendered' | 'raw' = 'rendered'): void {
   let current = initialArtifact;
   let mode: 'rendered' | 'raw' = initialMode;
-  let activeContent = current.summary || '';
 
   const renderModal = () => {
+    const summary = current.summary?.slice(0, MAX_INLINE_RENDER_CHARS) || '';
     const versions = versionsFor(current);
     const canText = isTextDocumentArtifact(current);
     const hasFile = Boolean(current.sourcePath || current.storedFilename);
+    const needsPreview = canText && (hasFile || current.summaryTruncated);
+    let activeContent = needsPreview ? null : summary;
     const metricsHtml = metrics(current);
     const versionPills =
       current.tag && versions.length > 1
@@ -5321,10 +5437,11 @@ function openReportModal(initialArtifact: SwarmArtifact, initialMode: 'rendered'
         ${metricsHtml ? `<div class="report-row doc-metrics">${metricsHtml}</div>` : ''}
         ${current.sourcePath ? `<div class="doc-path mono muted" title="${esc(current.sourcePath)}">${esc(current.sourcePath)}</div>` : ''}
         ${mediaPreview(current, true)}
+        ${current.kind === 'file' && !canText ? binaryFileNotice(current) : ''}
         ${
           canText
             ? `<div id="doc-content" class="doc-content ic-md">${
-                hasFile
+                activeContent === null
                   ? '<div class="muted text-sm" style="padding:12px 0;">Loading document…</div>'
                   : renderDocumentContent(activeContent, current, mode)
               }</div>`
@@ -5335,18 +5452,20 @@ function openReportModal(initialArtifact: SwarmArtifact, initialMode: 'rendered'
       </div>`,
     );
 
-    const img = document.querySelector<HTMLImageElement>('.lightbox img');
+    const modalBody = $('modal-body');
+    const img = modalBody.querySelector<HTMLImageElement>('.lightbox img');
     if (img) {
       const fullUrl = img.dataset.artifactSrc;
-      if (fullUrl) loadArtifactImageInto(img, fullUrl);
+      if (fullUrl) loadArtifactImageInto(img, fullUrl, current);
       img.onclick = () => img.classList.toggle('actual-size');
     }
 
-    const modalBody = $('modal-body');
     const modalVideo = modalBody.querySelector<HTMLVideoElement>('video[data-video-url]');
     if (modalVideo?.dataset.videoUrl) {
       void loadVideoIntoElement(modalBody, modalVideo, modalVideo.dataset.videoUrl, current);
     }
+    const contentEl = modalBody.querySelector<HTMLElement>('#doc-content');
+    const copyBtn = modalBody.querySelector<HTMLButtonElement>('[data-doc-copy]');
     modalBody.querySelectorAll<HTMLButtonElement>('[data-doc-mode]').forEach((btn) => {
       btn.onclick = () => {
         const nextMode = btn.dataset.docMode === 'raw' ? 'raw' : 'rendered';
@@ -5357,8 +5476,7 @@ function openReportModal(initialArtifact: SwarmArtifact, initialMode: 'rendered'
           b.classList.toggle('btn-primary', active);
           b.classList.toggle('btn-ghost', !active);
         });
-        const contentEl = document.getElementById('doc-content');
-        if (contentEl) contentEl.innerHTML = renderDocumentContent(activeContent, current, mode);
+        if (contentEl && activeContent !== null) contentEl.innerHTML = renderDocumentContent(activeContent, current, mode);
       };
     });
 
@@ -5367,14 +5485,14 @@ function openReportModal(initialArtifact: SwarmArtifact, initialMode: 'rendered'
         const next = versions.find((v) => v.id === btn.dataset.docVersion);
         if (!next || next.id === current.id) return;
         current = next;
-        activeContent = current.summary || '';
         renderModal();
       };
     });
 
-    const copyBtn = modalBody.querySelector<HTMLButtonElement>('[data-doc-copy]');
     if (copyBtn) {
+      copyBtn.disabled = activeContent === null;
       copyBtn.onclick = async () => {
+        if (activeContent === null) return;
         try {
           await navigator.clipboard.writeText(activeContent);
           showToast('Document copied');
@@ -5384,20 +5502,32 @@ function openReportModal(initialArtifact: SwarmArtifact, initialMode: 'rendered'
       };
     }
 
-    if (canText && hasFile) {
-      const targetId = current.id;
-      void fetchArtifactText(current).then((text) => {
-        if (current.id !== targetId) return;
-        const contentEl = document.getElementById('doc-content');
-        if (!contentEl) return;
-        if (text === null) {
-          activeContent = current.summary || '';
-          contentEl.innerHTML =
-            renderDocumentContent(activeContent, current, mode) +
-            '<p class="muted text-sm" style="margin-top:10px;">Report file unavailable. Showing the saved summary.</p>';
+    if (needsPreview && contentEl) {
+      void fetchArtifactText(current).then((res) => {
+        // A version switch or a different modal replaces this exact node.
+        if (!contentEl.isConnected) return;
+        if (res?.binary) {
+          modalBody.querySelector('.doc-mode-toggle')?.remove();
+          copyBtn?.remove();
+          contentEl.outerHTML = binaryFileNotice(current, res.sizeBytes);
           return;
         }
-        activeContent = text;
+        if (copyBtn) copyBtn.disabled = false;
+        if (!res) {
+          activeContent = summary;
+          contentEl.innerHTML =
+            renderDocumentContent(activeContent, current, mode) +
+            '<p class="muted text-sm">Document preview unavailable.</p>';
+          return;
+        }
+        if (res.truncated) {
+          contentEl.insertAdjacentHTML('beforebegin', `<div class="doc-truncation" role="status">
+            <span>Showing first ${fmtMediaBytes(res.returnedBytes)} of ${fmtMediaBytes(res.sizeBytes)}</span>
+            ${artifactPathActions(current)}
+          </div>`);
+          if (copyBtn) copyBtn.textContent = 'Copy preview';
+        }
+        activeContent = res.text ?? res.summary;
         contentEl.innerHTML = renderDocumentContent(activeContent, current, mode);
       });
     }
@@ -5418,7 +5548,9 @@ function openCompare(a: SwarmArtifact): void {
       <label>Before <select id="before" class="select select-sm">${options}</select></label>
       <label>After <select id="after" class="select select-sm">${options}</select></label>
     </div>
-    <div class="report-row">
+    <div id="before-notice" class="image-notice"></div>
+    <div id="after-notice" class="image-notice"></div>
+    <div class="report-row compare-controls">
       <button class="btn btn-sm" id="split-view" aria-pressed="true">Slider</button>
       <button class="btn btn-sm" id="grid-view" aria-pressed="false">Side by side</button>
     </div>
@@ -5435,8 +5567,8 @@ function openCompare(a: SwarmArtifact): void {
   function update(): void {
     const left = versions[before.selectedIndex];
     const right = versions[after.selectedIndex];
-    loadArtifactImageInto($<HTMLImageElement>('before-img'), artifactUrl(left.id, false));
-    loadArtifactImageInto($<HTMLImageElement>('after-img'), artifactUrl(right.id, false));
+    loadArtifactImageInto($<HTMLImageElement>('before-img'), artifactUrl(left.id, false), left, $('before-notice'));
+    loadArtifactImageInto($<HTMLImageElement>('after-img'), artifactUrl(right.id, false), right, $('after-notice'));
     $('deltas').innerHTML = metrics(right, left);
   }
   before.onchange = after.onchange = update;
@@ -5526,10 +5658,12 @@ async function handleReportAction(button: HTMLButtonElement): Promise<void> {
   if (action === 'flag') openReportForm(a);
   if (action === 'expand') openReportModal(a, 'rendered');
   if (action === 'open-raw') {
-    if (a.sourcePath && window.sidecar?.ui?.toggleAuxPane) {
+    if (isTextDocumentArtifact(a)) {
+      openReportModal(a, 'raw');
+    } else if (a.sourcePath && (a.kind === 'file' || window.sidecar?.ui?.toggleAuxPane)) {
       openFile(a.sourcePath);
     } else {
-      openReportModal(a, 'raw');
+      openReportModal(a);
     }
   }
 }

@@ -9,9 +9,11 @@ import {
   RESOURCE_MIME_TYPE,
 } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
-import { ensureImageThumbnailAsync } from './artifact-media.js';
+import {
+  DEFAULT_TEXT_PREVIEW_MAX_BYTES, ensureImageThumbnailAsync, isTextPreviewableArtifact, readTextPreviewSliceAsync,
+} from './artifact-media.js';
 import { inferArtifactKind, isReservedChannel } from './board-store.js';
-import { SwarmOrchestrator } from './orchestrator.js';
+import { snapshotArtifact, SwarmOrchestrator } from './orchestrator.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
 import type { BoardMessage, SwarmArtifact, SwarmMember, SwarmSnapshot, WorkerEvent } from './types.js';
 import type { WorktreeDiffResult } from './worktree-manager.js';
@@ -383,7 +385,9 @@ function shrinkValue(
   return out;
 }
 
-function compactMemberForStatus(m: SwarmMember & { unread?: number }): Record<string, unknown> {
+type SnapshotMember = NonNullable<SwarmSnapshot['swarm']>['members'][number];
+
+function compactMemberForStatus(m: SnapshotMember): Record<string, unknown> {
   return {
     name: m.name,
     role: m.role,
@@ -504,7 +508,7 @@ function jsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value), 'utf8');
 }
 
-function compactKilledMemberForUi(m: SwarmMember): Record<string, unknown> {
+function compactKilledMemberForUi(m: SnapshotMember): Record<string, unknown> {
   return {
     name: m.name,
     role: m.role,
@@ -542,17 +546,13 @@ function compactSnapshotForUi(snap: SwarmSnapshot, budget: number): Record<strin
           ? compactKilledMemberForUi(m)
           : {
               ...m,
-              lastAssistantMessage: m.lastAssistantMessage ? truncateString(m.lastAssistantMessage, 600) : m.lastAssistantMessage,
               queuedMessages: m.queuedMessages.slice(-5).map((q) => truncateString(q, 300)),
             },
       ),
       messages: sw.messages.slice(-DEFAULT_UI_TAIL).map(({ memberStates, memberStatesIsDelta, ...m }) => ({
         ...m, text: truncateString(m.text, 8000),
       })),
-      artifacts: (sw.artifacts ?? []).slice(0, 80).map((a) => ({
-        ...a,
-        summary: a.summary ? truncateString(a.summary, 600) : a.summary,
-      })),
+      artifacts: (sw.artifacts ?? []).slice(0, 80),
     },
   };
   const detail = payload.swarm;
@@ -1934,18 +1934,21 @@ export function createAgyCodexSwarmsMcpServer(opts: {
     {
       title: 'Inspect or Merge Worker Worktree',
       description:
-        'Inspect, sync, merge or clean up worktrees. Use dry_run to preview merge_many or prune, or merge_team for a team branch.',
+        'Inspect, sync, merge or clean up worktrees. NEVER run raw git worktree remove on swarm worktrees. ' +
+        'Use cleanup with worker or workers, or prune with include_killed: true for dead checkouts. Use dry_run to preview merge_many or prune.',
       inputSchema: strictInput({
         action: z.enum(['diff', 'sync', 'sync_from_worker', 'merge', 'cleanup', 'merge_team', 'merge_many', 'prune', 'reset_to_head']),
         worker: z.string().optional().describe('Worker roster name.'),
         from_worker: z.string().optional().describe('Source worker for sync_from_worker. The worker argument is the target.'),
         files: z.array(z.string()).optional().describe('Optional source paths to apply with sync_from_worker.'),
         preserve_uncommitted: z.boolean().optional().describe('For sync in merge mode, keep disjoint uncommitted changes without checkpointing.'),
-        workers: z.array(z.string()).min(1).optional().describe('Ordered worker names for merge_many.'),
+        workers: z.array(z.string()).min(1).optional().describe('Ordered worker names for merge_many or batch cleanup.'),
+        include_killed: z.boolean().optional().describe('For prune, include killed workers and unregistered linked swarm worktrees. Protect live workers and user locks.'),
+        workspace_dir: z.string().trim().min(1).optional().describe('For prune, scope cleanup to this Git repository, even without an active swarm.'),
         stat_only: z.boolean().optional().describe('Skip patch text for diff.'),
         max_diff_chars: z.number().int().min(200).max(120000).optional().describe('Patch character limit (default 16000).'),
         dry_run: z.boolean().optional().describe('Preview merge_many or prune without making changes.'),
-        force: z.boolean().optional().describe('Override ownership blocks on merge, allow overlapping edits on sync_from_worker or discard edits on reset_to_head.'),
+        force: z.boolean().optional().describe('Override ownership blocks on merge, allow overlapping edits on sync_from_worker or discard edits on reset_to_head. For prune with include_killed: true, allow removing dead worktrees with uncommitted edits or unmerged commits (otherwise reported in skippedDirty).'),
         team: z.string().optional().describe('Team id for merge_team.'),
         remove_branch: z.boolean().optional(),
         mode: z.enum(['merge', 'rebase']).optional().describe('For sync: merge (default) or rebase onto current base branch.'),
@@ -1963,6 +1966,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         if (args.action === 'prune') {
           const result = await orchestrator.pruneWorktreesAsync({
             swarmId: args.swarm_id, forceDeleteBranches: args.force_delete_branches ?? args.force_delete_branch,
+            workspaceDir: args.workspace_dir, includeKilled: args.include_killed, force: args.force,
             dryRun: args.dry_run === true,
           });
           return okJson(result.summary, { ...result });
@@ -1983,6 +1987,13 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           if (!args.team) throw new Error('team is required for merge_team.');
           const result = await orchestrator.mergeTeamBranchAsync({
             swarmId: args.swarm_id, team: args.team, squash: args.squash, removeBranch: args.remove_branch,
+          });
+          return okJson(result.summary, { ...result });
+        }
+        if (args.action === 'cleanup' && args.workers) {
+          if (args.worker !== undefined) throw new Error('Provide either worker or workers for cleanup.');
+          const result = await orchestrator.cleanupWorktrees({
+            swarmId: args.swarm_id, workers: args.workers, forceDeleteBranch: args.force_delete_branch,
           });
           return okJson(result.summary, { ...result });
         }
@@ -2456,9 +2467,22 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         const swarm = orchestrator.store.getSwarm(args.swarm_id);
         if (!swarm) throw new Error(`Unknown swarm "${args.swarm_id}"`);
         const resolved = orchestrator.store.resolveArtifactFilePath(swarm.id, args.artifact_id);
-        if (!resolved) throw new Error(`Artifact "${args.artifact_id}" not found`);
-        const st = await stat(resolved.filePath).catch(() => null);
-        if (!st || !st.isFile()) throw new Error('Artifact file does not exist on disk');
+        const st = resolved && await stat(resolved.filePath).catch(() => null);
+        const maxChars = 120_000;
+        if (!resolved || !st?.isFile()) {
+          const artifact = orchestrator.store.listArtifacts(swarm.id).find(a => a.id === args.artifact_id);
+          if (!artifact) throw new Error(`Artifact "${args.artifact_id}" not found`);
+          if (artifact.kind !== 'report' && artifact.kind !== 'markdown') throw new Error('Artifact file does not exist on disk');
+          const summary = artifact.summary ?? '';
+          return okJson('ok', {
+            artifact: snapshotArtifact(artifact),
+            kind: artifact.kind,
+            mimeType: artifact.mimeType ?? null,
+            sizeBytes: Buffer.byteLength(summary, 'utf8'),
+            truncated: summary.length > maxChars,
+            text: summary.slice(0, maxChars),
+          }, MAX_MCP_UI_RESPONSE_BYTES);
+        }
 
         if (resolved.mimeType.startsWith('image/')) {
           const artifactsDir = join(orchestrator.store.dataDir, 'swarms', swarm.id, 'artifacts');
@@ -2504,24 +2528,17 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           );
         }
 
-        if (
-          resolved.mimeType.startsWith('text/') ||
-          resolved.mimeType.includes('json') ||
-          resolved.artifact.kind === 'markdown' ||
-          resolved.artifact.kind === 'report'
-        ) {
-          const rawBuf = await readFile(resolved.filePath);
-          const maxChars = 120_000;
-          const fullText = rawBuf.toString('utf8');
+        if (isTextPreviewableArtifact(resolved.artifact)) {
+          const preview = await readTextPreviewSliceAsync(resolved.filePath, st.size, DEFAULT_TEXT_PREVIEW_MAX_BYTES);
           return okJson(
             'ok',
             {
-              artifact: resolved.artifact,
+              artifact: snapshotArtifact(resolved.artifact),
               kind: resolved.artifact.kind,
               mimeType: resolved.mimeType,
               sizeBytes: st.size,
-              truncated: fullText.length > maxChars,
-              text: fullText.slice(0, maxChars),
+              truncated: preview.truncated || preview.text.length > maxChars,
+              text: preview.text.slice(0, maxChars),
             },
             MAX_MCP_UI_RESPONSE_BYTES,
           );

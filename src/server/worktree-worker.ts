@@ -1,11 +1,13 @@
 import { parentPort } from 'node:worker_threads';
 import {
+  cancelDeferredCleanup,
   isGitRepoWithHead,
   mergeBranchIntoTarget,
   mergeManyWorktrees,
   mergeWorkerWorktree,
   pruneWorktrees,
   removeTeamIntegrationBranch,
+  removeWorkerWorktreeAsync,
   resetWorktreeToHead,
   syncWorkerWorktree,
   syncWorktreeFromWorker,
@@ -19,6 +21,7 @@ type WorktreeOp =
   | 'mergeBranchIntoTarget'
   | 'mergeManyWorktrees'
   | 'removeTeamIntegrationBranch'
+  | 'removeWorkerWorktreeAsync'
   | 'syncWorkerWorktree'
   | 'syncWorktreeFromWorker'
   | 'resetWorktreeToHead'
@@ -37,6 +40,12 @@ const handlers: Record<WorktreeOp, (...args: any[]) => unknown> = {
   mergeBranchIntoTarget,
   mergeManyWorktrees,
   removeTeamIntegrationBranch,
+  async removeWorkerWorktreeAsync(...args: Parameters<typeof removeWorkerWorktreeAsync>) {
+    const result = await removeWorkerWorktreeAsync(...args);
+    // The orchestrator owns retries so it can recheck worker identity and cwd.
+    if (result.deferred && args[1]) cancelDeferredCleanup(args[1]);
+    return result;
+  },
   syncWorkerWorktree,
   syncWorktreeFromWorker,
   resetWorktreeToHead,
@@ -47,7 +56,7 @@ if (!parentPort) {
   throw new Error('worktree-worker must be launched as a Worker thread');
 }
 
-parentPort.on('message', (msg: WorkerRequest) => {
+parentPort.on('message', async (msg: WorkerRequest) => {
   const { id, op, args } = msg;
   const fn = handlers[op];
   if (!fn) {
@@ -55,7 +64,7 @@ parentPort.on('message', (msg: WorkerRequest) => {
     return;
   }
   try {
-    const result = fn(...args);
+    const result = await fn(...args);
     parentPort!.postMessage({ id, ok: true, result });
   } catch (err) {
     const e = err instanceof Error ? err : new Error(String(err));

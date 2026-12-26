@@ -109,6 +109,7 @@ const POLL_TIMEOUT_MS = 15_000;
 const POLL_STUCK_MS = 20_000;
 const ACTION_TIMEOUT_MS = 35_000;
 const REPORTS_PAGE_SIZE = 50;
+const MAX_ARTIFACT_PREVIEW_CHARS = 120_000;
 const GRAPH_CACHE_FRESH_WORKING_MS = 8_000;
 const GRAPH_CACHE_FRESH_IDLE_MS = 25_000;
 
@@ -3386,7 +3387,7 @@ function renderDrawerReports(
   swarm: NonNullable<SwarmSnapshot['swarm']>,
   headerHtml: string,
 ): void {
-  const all = swarm.artifacts ?? [];
+  const all: SwarmArtifact[] = swarm.artifacts ?? [];
   const tags = Array.from(new Set(all.map((a) => a.tag).filter(Boolean) as string[])).sort();
   const workers = Array.from(new Set(all.map((a) => a.worker))).sort();
 
@@ -3448,6 +3449,8 @@ function renderDrawerReports(
           ${slice
             .map((a) => {
               const metricsEntries = a.metrics ? Object.entries(a.metrics).slice(0, 6) : [];
+              const readReport = a.summaryTruncated && (a.kind === 'report' || a.kind === 'markdown');
+              const readLabel = readReport ? 'Read report' : a.kind === 'image' ? 'Preview' : 'Read';
               return `
               <article class="report-card">
                 <div class="title-row" style="justify-content:space-between;">
@@ -3466,7 +3469,8 @@ function renderDrawerReports(
                 }
                 ${a.summary ? `<div class="text-xs muted">${esc(a.summary)}</div>` : ''}
                 <div class="card-actions" style="margin-top:auto;">
-                  <button type="button" class="btn btn-primary btn-sm" data-open-artifact="${esc(a.id)}">${a.kind === 'image' ? 'Preview' : 'Read'}</button>
+                  <button type="button" class="btn btn-primary btn-sm" data-open-artifact="${esc(a.id)}">${readLabel}</button>
+                  ${readReport && a.summaryBytes && !a.sourcePath && !a.storedFilename ? `<span class="muted text-xs">${fmtBytes(a.summaryBytes)}</span>` : ''}
                   ${a.sourcePath ? `<button type="button" class="btn btn-ghost btn-sm" data-copy-path="${esc(a.sourcePath)}">Copy path</button>` : ''}
                 </div>
               </article>`;
@@ -3796,7 +3800,9 @@ async function openArtifactModal(swarmId: string, artifactId: string): Promise<v
   titleEl.textContent = 'Preview';
   metaEl.textContent = '';
   bodyEl.innerHTML = '<div class="muted text-xs">Loading preview…</div>';
+  const loading = bodyEl.firstElementChild;
 
+  // A report may only have a shortened summary in the snapshot, with no file path.
   const res = await callServer<{
     artifact?: SwarmArtifact;
     kind?: string;
@@ -3808,6 +3814,7 @@ async function openArtifactModal(swarmId: string, artifactId: string): Promise<v
     path?: string | null;
   }>('ui_artifact_content', { swarm_id: swarmId, artifact_id: artifactId, thumb: true });
 
+  if (modal.classList.contains('hidden') || bodyEl.firstElementChild !== loading) return;
   if (!res || !res.artifact) {
     bodyEl.innerHTML = '<div class="muted text-xs">Could not load preview.</div>';
     return;
@@ -3818,15 +3825,19 @@ async function openArtifactModal(swarmId: string, artifactId: string): Promise<v
     .filter(Boolean)
     .join(' · ');
 
+  const reportText = a.kind === 'report' || a.kind === 'markdown' ? a.summary : undefined;
+  const text = res.text ?? reportText;
   if (res.dataUrl) {
     bodyEl.innerHTML = `
       <img class="doc-modal-img" src="${esc(res.dataUrl)}" alt="${esc(a.title)}" />
-      ${a.summary ? `<div class="cc-md" style="margin-top:12px;">${renderChatMarkdown(a.summary, { copyButtons: false })}</div>` : ''}
+      ${a.summary ? `<div class="cc-md" style="margin-top:12px;">${renderChatMarkdown(a.summary.slice(0, MAX_ARTIFACT_PREVIEW_CHARS), { copyButtons: false })}</div>` : ''}
     `;
-  } else if (typeof res.text === 'string') {
+  } else if (typeof text === 'string') {
+    const truncated = res.truncated || text.length > MAX_ARTIFACT_PREVIEW_CHARS || (res.text == null && a.summaryTruncated);
+    const preview = text.slice(0, MAX_ARTIFACT_PREVIEW_CHARS);
     bodyEl.innerHTML = `
-      ${res.truncated ? '<div class="pill pill-warn" style="margin-bottom:10px;">Showing the first 120 KB</div>' : ''}
-      <div class="cc-md">${renderChatMarkdown(res.text, { copyButtons: false })}</div>
+      ${truncated ? `<div class="pill pill-warn" style="margin-bottom:10px;">Preview truncated · Showing first ${fmtBytes(new TextEncoder().encode(preview).byteLength)}</div>` : ''}
+      <div class="cc-md">${renderChatMarkdown(preview, { copyButtons: false })}</div>
     `;
   } else {
     bodyEl.innerHTML = `

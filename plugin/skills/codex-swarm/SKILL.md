@@ -119,4 +119,14 @@ The watcher reads the local control endpoint from `control.json`. Use `--data-di
    - `top_level` — Have the lead review each leaf. Merge each verified leaf (or direct worker in a flat swarm) with `codex_swarm_worktree(action="merge", worker="<name>")`.
 4. For disjoint direct branches, preview `codex_swarm_worktree(action="merge_many", workers=["api","ui"], dry_run=true)`. Preview checks dirty paths, but Git merge-tree sees committed edits only. Resolve ownership and overlap issues first. Run without `dry_run` to checkpoint and merge in order. Check the returned merged and conflict lists before retrying a partial merge.
 5. Use control action `kill` with `worker` or `workers: ["api","ui"]`. For `kill_standby`, filter with `only_groups`, `exclude_groups` and `exclude_workers`. Request `remove_worktree: true` only after saving needed changes and reports.
-6. Use worktree action `reset_to_head` on a reusable checkout. It refuses dirty files or unmerged commits unless forced. Verify the target before using `force: true`, which discards work. Use `prune` to clear orphaned worktrees and check freed bytes and still-locked paths.
+6. **Never run raw `git worktree remove`, `rm -rf`, or `Remove-Item -Recurse` on swarm worktrees.** On Windows, bridged `share_deps` / `share_paths` (`node_modules`, `.venv`, asset/cache directories) are NTFS directory junctions pointing into the main repo; Git for Windows and recursive shell delete follow junctions and wipe real repo files. Junctioned worktrees on Windows are automatically Git-locked with a warning reason (`agy-codex-swarms: ...`) so `git worktree remove --force` fails closed.
+7. Clean up dead worktrees safely using:
+   - `codex_swarm_worktree(action="cleanup", worker="<name>")` or batch `workers: ["w1", "w2", ...]`.
+   - `codex_swarm_worktree(action="prune", dry_run=true)` for orphaned directories, or add `include_killed: true` (and optional `workspace_dir: "<repo>"`) to preview and safely remove remaining worktrees of killed workers and dead `agy-codex-swarms/*` / legacy `oaiswarm/*` checkouts in one call (dirty/unmerged dead worktrees are skipped unless `force: true`; user-locked worktrees and live workers are always protected).
+   - Outside an active MCP session, run the bundled safe CLI from the installed plugin directory or checkout:
+     ```sh
+     node dist/server/safe-worktree-rm.mjs --repo <repoDir> --dry-run
+     node dist/server/safe-worktree-rm.mjs --repo <repoDir> --all-dead [--force] [--delete-branches]
+     node dist/server/safe-worktree-rm.mjs --repo <repoDir> --path <worktreePath> [--force]
+     ```
+8. Use worktree action `reset_to_head` on a reusable checkout. It refuses dirty files or unmerged commits unless forced. Verify the target before using `force: true`, which discards work.

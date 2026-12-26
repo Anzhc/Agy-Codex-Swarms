@@ -1,19 +1,24 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { readFile, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { atomicTempPath } from './data-paths.js';
 import { z } from 'zod';
 import {
+  ARTIFACT_OPEN_RANGE_MAX_BYTES,
   buildArtifactCacheHeaders,
   ensureImageThumbnailAsync,
+  isTextPreviewableArtifact,
   matchesIfNoneMatch,
-  MAX_UNRANGED_VIDEO_BYTES,
-  MAX_VIDEO_RANGE_CHUNK_BYTES,
+  MAX_ARTIFACT_RANGE_CHUNK_BYTES,
+  MAX_TEXT_PREVIEW_BYTES,
+  MAX_UNRANGED_ARTIFACT_BYTES,
   parseByteRange,
   readFileSliceAsync,
-  VIDEO_OPEN_RANGE_MAX_BYTES,
+  readTextPreviewSliceAsync,
+  summaryPreview,
+  textPreviewLimit,
 } from './artifact-media.js';
 import type { SwarmOrchestrator } from './orchestrator.js';
 
@@ -256,6 +261,36 @@ export class ControlIpcServer {
         return;
       }
 
+      if (method === 'GET' && path === '/artifact-text') {
+        const swarmId = url.searchParams.get('swarmId') || url.searchParams.get('swarm_id');
+        const id = url.searchParams.get('id');
+        const store = this.orchestrator.store;
+        const swarm = swarmId && store.getSwarm(swarmId);
+        if (!swarm || !id) return sendJson(res, 404, { error: 'Artifact not found' });
+        const file = store.resolveArtifactFilePath(swarm.id, id);
+        const artifact = file?.artifact ?? store.getArtifact(swarm.id, id);
+        if (!artifact) return sendJson(res, 404, { error: 'Artifact not found' });
+
+        const st = file && await stat(file.filePath).catch(() => null);
+        const { title, kind } = artifact;
+        const summary = artifact.summary ?? '';
+        const binary = !isTextPreviewableArtifact(artifact);
+        const maxBytes = textPreviewLimit(url.searchParams.get('maxBytes'));
+        const boundedSummary = summaryPreview(summary, MAX_TEXT_PREVIEW_BYTES).text;
+        const metadata = {
+          id: artifact.id, title, kind, mimeType: artifact.mimeType ?? null,
+          sizeBytes: st?.size ?? artifact.sizeBytes ?? 0, binary, summary: boundedSummary, sourcePath: artifact.sourcePath ?? null,
+        };
+        if (!binary && file && st?.isFile()) {
+          const preview = await readTextPreviewSliceAsync(file.filePath, st.size, maxBytes);
+          return sendJson(res, 200, { ...metadata, source: 'file', ...preview });
+        }
+        if (!binary && (kind === 'report' || kind === 'markdown' || summary)) {
+          return sendJson(res, 200, { ...metadata, source: 'summary', ...summaryPreview(summary, maxBytes) });
+        }
+        return sendJson(res, 200, { ...metadata, source: 'none', text: null, returnedBytes: 0, truncated: false });
+      }
+
       if ((method === 'GET' || method === 'HEAD') && path === '/artifact-file') {
         const swarmId = url.searchParams.get('swarmId') || url.searchParams.get('swarm_id');
         const id = url.searchParams.get('id');
@@ -309,19 +344,14 @@ export class ControlIpcServer {
           'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'",
         };
 
-        const queryRange = url.searchParams.get('range') || undefined;
-        const rangeHeader = (typeof req.headers.range === 'string' && req.headers.range) ? req.headers.range : queryRange;
-        const ifNoneMatch = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : undefined;
-        if (!rangeHeader && matchesIfNoneMatch(ifNoneMatch, etag)) {
-          res.writeHead(304, baseHeaders);
+        if (method === 'HEAD') {
+          res.writeHead(200, { ...baseHeaders, 'Content-Length': serveSize });
           res.end();
           return;
         }
 
-        const isVideo = serveMime.startsWith('video/');
-        const openRangeCap = isVideo ? VIDEO_OPEN_RANGE_MAX_BYTES : undefined;
-        const maxChunkCap = isVideo ? MAX_VIDEO_RANGE_CHUNK_BYTES : undefined;
-        const parsedRange = parseByteRange(rangeHeader, serveSize, openRangeCap, maxChunkCap);
+        const rangeHeader = req.headers.range || url.searchParams.get('range') || undefined;
+        const parsedRange = parseByteRange(rangeHeader, serveSize, ARTIFACT_OPEN_RANGE_MAX_BYTES, MAX_ARTIFACT_RANGE_CHUNK_BYTES);
         if (parsedRange.kind === 'unsatisfiable') {
           res.writeHead(416, {
             ...baseHeaders,
@@ -333,28 +363,25 @@ export class ControlIpcServer {
         }
 
         if (parsedRange.kind === 'partial') {
-          const chunkLen = parsedRange.end - parsedRange.start + 1;
+          const slice = await readFileSliceAsync(servePath, parsedRange.start, parsedRange.end);
+          if (slice.length !== parsedRange.end - parsedRange.start + 1) {
+            return sendJson(res, 409, { error: 'Artifact changed during read' });
+          }
           res.writeHead(206, {
             ...baseHeaders,
             'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${serveSize}`,
-            'Content-Length': chunkLen,
+            'Content-Length': slice.length,
           });
-          if (method === 'HEAD') {
-            res.end();
-            return;
-          }
-          const slice = await readFileSliceAsync(servePath, parsedRange.start, parsedRange.end);
           res.end(slice);
           return;
         }
 
-        // Never stream huge un-ranged videos in one HTTP/1.1 200 OK body (protects gateway sockets).
-        if (method === 'GET' && isVideo && serveSize > MAX_UNRANGED_VIDEO_BYTES) {
+        if (serveSize > MAX_UNRANGED_ARTIFACT_BYTES) {
           const errBody = JSON.stringify({
-            error: 'Video exceeds unranged transfer limit; request byte ranges',
+            error: 'Artifact exceeds unranged transfer limit; request byte ranges',
             sizeBytes: serveSize,
-            maxUnrangedBytes: MAX_UNRANGED_VIDEO_BYTES,
-            chunkBytes: VIDEO_OPEN_RANGE_MAX_BYTES,
+            maxUnrangedBytes: MAX_UNRANGED_ARTIFACT_BYTES,
+            chunkBytes: ARTIFACT_OPEN_RANGE_MAX_BYTES,
           });
           res.writeHead(413, {
             ...baseHeaders,
@@ -366,15 +393,13 @@ export class ControlIpcServer {
           return;
         }
 
-        res.writeHead(200, {
-          ...baseHeaders,
-          'Content-Length': serveSize,
-        });
-        if (method === 'HEAD') {
+        if (!rangeHeader && matchesIfNoneMatch(req.headers['if-none-match'], etag)) {
+          res.writeHead(304, baseHeaders);
           res.end();
           return;
         }
-        const data = await readFile(servePath);
+        const data = await readFileSliceAsync(servePath, 0, serveSize - 1);
+        res.writeHead(200, { ...baseHeaders, 'Content-Length': data.length });
         res.end(data);
         return;
       }

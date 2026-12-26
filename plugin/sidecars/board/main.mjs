@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
-import { open as openFile, readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
+import { open as openFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +9,7 @@ import { Response, SidecarApp } from 'sidecar_sdk';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = new SidecarApp();
 const DEFAULT_TAIL = 80;
+const SNAPSHOT_ARTIFACT_SUMMARY_MAX_CHARS = 400;
 
 function dataDirs(slug, override) {
   const roots = [
@@ -168,6 +169,17 @@ function withoutReplayStates({ memberStates, memberStatesIsDelta, ...message }) 
   return message;
 }
 
+function snapshotArtifact(artifact) {
+  const summary = artifact?.summary;
+  if (!summary || summary.length <= SNAPSHOT_ARTIFACT_SUMMARY_MAX_CHARS) return artifact;
+  return {
+    ...artifact,
+    summary: summary.slice(0, SNAPSHOT_ARTIFACT_SUMMARY_MAX_CHARS).trimEnd() + '…',
+    summaryTruncated: true,
+    summaryBytes: Buffer.byteLength(summary, 'utf8'),
+  };
+}
+
 function readDiskFallbackSnapshot(conversationId, requestedSwarmId, etag, tailParam, sinceSeqParam, knownCountParam) {
   const { dir } = resolveDataSource();
   const indexPath = join(dir, 'index.json');
@@ -315,7 +327,7 @@ function readDiskFallbackSnapshot(conversationId, requestedSwarmId, etag, tailPa
       createdAt: meta.createdAt,
       updatedAt: meta.updatedAt,
       groups: Object.values(meta.groups || {}),
-      members: Object.values(meta.members || {}).map((m) => ({
+      members: Object.values(meta.members || {}).map(({ lastAssistantMessage, injectedContractVersions, bridgedPaths, sharePaths, ...m }) => ({
         ...m,
         unread: Math.max(0, head - (m.lastReadSeq || 0)),
       })),
@@ -323,7 +335,7 @@ function readDiskFallbackSnapshot(conversationId, requestedSwarmId, etag, tailPa
       ...(delta ? { delta: true } : start > 0 ? { messagesOffset: start } : {}),
       totalMessages,
       hasReplayStates: totalMessages > 0,
-      contracts, proposals, artifacts, locks: [],
+      contracts, proposals, artifacts: artifacts.map(snapshotArtifact), locks: [],
       edges: [],
       approvals: [],
     },
@@ -407,9 +419,12 @@ const artifactTypes = {
   '.gif': 'image/gif', '.svg': 'image/svg+xml', '.mp4': 'video/mp4', '.webm': 'video/webm',
   '.md': 'text/markdown', '.txt': 'text/plain',
 };
-const VIDEO_OPEN_RANGE_MAX_BYTES = 1024 * 1024;
-const MAX_VIDEO_RANGE_CHUNK_BYTES = 2 * 1024 * 1024;
-const MAX_UNRANGED_VIDEO_BYTES = 4 * 1024 * 1024;
+// Keep the standalone fallback in sync with src/server/artifact-media.ts.
+const ARTIFACT_OPEN_RANGE_MAX_BYTES = 1024 * 1024;
+const MAX_ARTIFACT_RANGE_CHUNK_BYTES = 2 * 1024 * 1024;
+const MAX_UNRANGED_ARTIFACT_BYTES = 4 * 1024 * 1024;
+const DEFAULT_TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
+const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
 const ARTIFACT_SECURITY_HEADERS = {
   'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'",
   'X-Content-Type-Options': 'nosniff',
@@ -484,6 +499,43 @@ async function readSlice(fp, start, end) {
   }
 }
 
+const TEXT_DOC_EXT_RE = /\.(?:md|markdown|mdx|txt|json|jsonl|jsonc|yaml|yml|toml|csv|tsv|log|ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|c|cpp|h|hpp|cs|wgsl|glsl|hlsl|html|css|scss|xml|sql|sh|bash|ps1|ini|cfg|env)$/i;
+const BINARY_EXT_RE = /\.(?:zip|gz|tar|bz2|xz|7z|rar|bin|exe|dll|pdf|png|jpe?g|webp|gif|svg|mp4|webm|mov|mp3|wav)$/i;
+
+function isTextPreviewableArtifact(artifact) {
+  const { kind } = artifact;
+  const mime = artifact.mimeType || '';
+  const name = artifact.sourcePath || artifact.storedFilename || '';
+  if (kind === 'image' || kind === 'video' || /^(?:image|video|audio)\//i.test(mime) ||
+      /^application\/(?:zip|x-zip-compressed|pdf|gzip)\b/i.test(mime) || BINARY_EXT_RE.test(name)) return false;
+  return kind === 'report' || kind === 'markdown' || /^text\//i.test(mime) ||
+    /json|xml|yaml|javascript|typescript/i.test(mime) || TEXT_DOC_EXT_RE.test(name);
+}
+
+function textPreviewLimit(value) {
+  const bytes = value ? Number(value) : NaN;
+  return Number.isFinite(bytes) ? Math.max(1024, Math.min(Math.floor(bytes), MAX_TEXT_PREVIEW_BYTES))
+    : DEFAULT_TEXT_PREVIEW_MAX_BYTES;
+}
+
+function summaryPreview(summary, maxBytes) {
+  const sizeBytes = Buffer.byteLength(summary, 'utf8');
+  if (sizeBytes <= maxBytes) return { sizeBytes, text: summary, returnedBytes: sizeBytes, truncated: false };
+  // Buffer.write stops at a complete code point and never allocates the whole encoded summary.
+  const bytes = Buffer.allocUnsafe(maxBytes);
+  const returnedBytes = bytes.write(summary, 'utf8');
+  return { sizeBytes, text: bytes.toString('utf8', 0, returnedBytes), returnedBytes, truncated: true };
+}
+
+async function readTextPreviewSliceAsync(filePath, totalSize, maxBytes) {
+  const sliceLen = Math.min(totalSize, maxBytes);
+  const bytes = await readSlice(filePath, 0, sliceLen - 1);
+  // Streaming decode holds back an incomplete final UTF-8 character. Keep any BOM in the byte count.
+  const truncated = totalSize > bytes.length;
+  const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes, { stream: truncated });
+  return { text, returnedBytes: Buffer.byteLength(text, 'utf8'), truncated };
+}
+
 function extractRequestHeader(req, name) {
   if (!req) return '';
   if (typeof req.get === 'function') {
@@ -498,30 +550,131 @@ function extractRequestHeader(req, name) {
   return typeof val === 'string' ? val : '';
 }
 
+// Stored artifacts must stay under their canonical swarm directory. Only an explicit
+// reference-only record may select an absolute source path, and it must be a plain file.
+function diskArtifact(dataDir, swarmId, id) {
+  const root = join(realpathSync(dataDir), 'swarms');
+  if (realpathSync(root) !== root) return null;
+  const dir = diskSwarmDir(root, swarmId);
+  if (!dir) return null;
+  const index = join(dir, 'artifacts.json');
+  if (!lstatSync(index).isFile() || realpathSync(index) !== index) return null;
+  const artifact = readEntries(dir, 'artifacts.json').find(a => a?.id === id);
+  if (!artifact || (artifact.swarmId && artifact.swarmId !== swarmId)) return null;
+  let fp;
+  if (artifact.referenceOnly) {
+    if (!artifact.sourcePath || !isAbsolute(artifact.sourcePath)) return null;
+    fp = artifact.sourcePath;
+  } else {
+    const name = artifact.storedFilename;
+    if (!name) return { dir, artifact };
+    if (/[\\/:\0]|[. ]$/.test(name)) return null;
+    const artifactsDir = join(dir, 'artifacts');
+    const stat = lstatSync(artifactsDir, { throwIfNoEntry: false });
+    if (!stat) return { dir, artifact };
+    if (!stat.isDirectory() || realpathSync(artifactsDir) !== artifactsDir) return null;
+    fp = join(artifactsDir, name);
+  }
+  const sourceStat = lstatSync(fp, { throwIfNoEntry: false });
+  if (!sourceStat) return { dir, artifact };
+  if (!sourceStat.isFile() || realpathSync(fp) !== fp) return null;
+  return { dir, artifact, fp, sourceStat };
+}
+
+function artifactTooLarge(sizeBytes, headers) {
+  const body = JSON.stringify({
+    error: 'Artifact exceeds unranged transfer limit; request byte ranges',
+    sizeBytes,
+    maxUnrangedBytes: MAX_UNRANGED_ARTIFACT_BYTES,
+    chunkBytes: ARTIFACT_OPEN_RANGE_MAX_BYTES,
+  });
+  return new Response(body, {
+    status: 413,
+    contentType: 'application/json; charset=utf-8',
+    headers: { ...headers, 'X-Artifact-Size': String(sizeBytes), 'Content-Length': String(Buffer.byteLength(body)) },
+  });
+}
+
+app.api(
+  '/api/artifact-text',
+  async (data) => {
+    const swarmId = String(data.swarmId || data.swarm_id || '');
+    const id = String(data.id || '');
+    const missing = () => new Response(JSON.stringify({ error: 'Artifact not found' }), {
+      status: 404, contentType: 'application/json; charset=utf-8',
+    });
+    if (!validSwarmId(swarmId) || !id) return missing();
+    const maxBytes = textPreviewLimit(String(data.maxBytes ?? ''));
+    const qs = new URLSearchParams({ swarmId, id, maxBytes: String(maxBytes) });
+    const result = await callControl('GET', '/artifact-text?' + qs.toString());
+    if (result.ok) return result.data;
+    if (!result.offline) return new Response(JSON.stringify({ error: result.error }), {
+      status: result.status, contentType: 'application/json; charset=utf-8',
+    });
+
+    try {
+      const entry = diskArtifact(resolveDataSource().dir, swarmId, id);
+      if (!entry) return missing();
+      const { artifact, fp, sourceStat } = entry;
+      const { title, kind } = artifact;
+      const summary = artifact.summary ?? '';
+      const binary = !isTextPreviewableArtifact(artifact);
+      const boundedSummary = summaryPreview(summary, MAX_TEXT_PREVIEW_BYTES).text;
+      const metadata = {
+        id, title, kind, mimeType: artifact.mimeType ?? null,
+        sizeBytes: sourceStat?.size ?? artifact.sizeBytes ?? 0, binary, summary: boundedSummary, sourcePath: artifact.sourcePath ?? null,
+      };
+      if (!binary && fp) {
+        const preview = await readTextPreviewSliceAsync(fp, sourceStat.size, maxBytes);
+        return { ...metadata, source: 'file', ...preview };
+      }
+      if (!binary && (kind === 'report' || kind === 'markdown' || summary)) {
+        return { ...metadata, source: 'summary', ...summaryPreview(summary, maxBytes) };
+      }
+      return { ...metadata, source: 'none', text: null, returnedBytes: 0, truncated: false };
+    } catch {
+      return missing();
+    }
+  },
+  'GET',
+);
+
+// Older control servers only capped video. Bound the requested range before proxying
+// even when the file size isn't known yet. Keep suffix ranges relative to EOF.
+function boundedProxyRange(header) {
+  const range = parseByteRange(header, Number.MAX_SAFE_INTEGER, ARTIFACT_OPEN_RANGE_MAX_BYTES, MAX_ARTIFACT_RANGE_CHUNK_BYTES);
+  if (range.kind !== 'partial') return header;
+  return /^bytes=\s*-/i.test(header.trim())
+    ? `bytes=-${range.end - range.start + 1}`
+    : `bytes=${range.start}-${range.end}`;
+}
+
 app.api(
   '/api/artifact-file',
   async (data, req) => {
-    const swarmId = String(data.swarmId || '');
+    const swarmId = String(data.swarmId || data.swarm_id || '');
     const id = String(data.id || '');
     const wantThumb = data.thumb === '1' || data.thumb === 'true' || data.thumb === true;
     const missing = () => new Response('Artifact unavailable', { status: 404, contentType: 'text/plain' });
-    if (!/^[\w-][\w.-]*$/.test(swarmId) || swarmId.endsWith('.') || !id) return missing();
-    const rangeHeader = extractRequestHeader(req, 'range') || (typeof data.range === 'string' ? data.range : '');
-    const ifNoneMatch = extractRequestHeader(req, 'if-none-match');
-    const ctrl = resolveDataSource().control;
+    if (!validSwarmId(swarmId) || !id) return missing();
+    const head = req?.method === 'HEAD';
+    const rangeHeader = head ? '' : extractRequestHeader(req, 'range') || (typeof data.range === 'string' ? data.range : '');
+    const ifNoneMatch = head ? '' : extractRequestHeader(req, 'if-none-match');
+    const { dir: dataDir, control: ctrl } = resolveDataSource();
     if (ctrl) {
       try {
         const qs = new URLSearchParams({ swarmId, id });
         if (wantThumb) qs.set('thumb', '1');
-        if (rangeHeader) qs.set('range', rangeHeader);
+        const proxyRange = boundedProxyRange(rangeHeader);
+        if (proxyRange) qs.set('range', proxyRange);
         const upHeaders = { Authorization: 'Bearer ' + ctrl.token };
-        if (rangeHeader) upHeaders.Range = rangeHeader;
+        if (proxyRange) upHeaders.Range = proxyRange;
         if (ifNoneMatch) upHeaders['If-None-Match'] = ifNoneMatch;
         const res = await fetch(ctrl.url + '/artifact-file?' + qs.toString(), {
+          method: head ? 'HEAD' : 'GET',
           headers: upHeaders,
           signal: AbortSignal.timeout(20000),
         });
-        if (res.status === 404) return missing();
         const respHeaders = {
           ...ARTIFACT_SECURITY_HEADERS,
           'Accept-Ranges': res.headers.get('accept-ranges') || 'bytes',
@@ -534,18 +687,27 @@ app.api(
         const artifactSize = res.headers.get('x-artifact-size');
         if (artifactSize) respHeaders['X-Artifact-Size'] = artifactSize;
         if (res.status === 304 || res.status === 416) {
+          await res.body?.cancel();
           return new Response('', { status: res.status, headers: respHeaders });
         }
-        if (res.status === 413) {
-          const errBody = await res.text();
-          respHeaders['Content-Length'] = String(Buffer.byteLength(errBody));
-          return new Response(errBody, {
-            status: 413,
-            contentType: 'application/json; charset=utf-8',
-            headers: respHeaders,
+        if (!res.ok) {
+          await res.body?.cancel();
+          return res.status === 413 && artifactSize ? artifactTooLarge(Number(artifactSize), respHeaders) : missing();
+        }
+        const length = Number(res.headers.get('content-length') ?? NaN);
+        const limit = res.status === 206 ? MAX_ARTIFACT_RANGE_CHUNK_BYTES : MAX_UNRANGED_ARTIFACT_BYTES;
+        if (!Number.isSafeInteger(length) || length < 0 || (!head && length > limit)) {
+          await res.body?.cancel();
+          if (res.status === 200 && length > limit) return artifactTooLarge(length, respHeaders);
+          throw new Error('Unbounded control response');
+        }
+        if (head) {
+          return new Response('', {
+            status: 200,
+            contentType: res.headers.get('content-type') || 'application/octet-stream',
+            headers: { ...respHeaders, 'Content-Length': String(length) },
           });
         }
-        if (!res.ok && res.status !== 206) return missing();
         const body = Buffer.from(await res.arrayBuffer());
         respHeaders['Content-Length'] = String(body.length);
         return new Response(body, {
@@ -558,23 +720,9 @@ app.api(
       }
     }
     try {
-      const root = realpathSync(join(resolveDataSource().dir, 'swarms'));
-      const dir = join(root, swarmId);
-      if (realpathSync(dir) !== dir) return missing();
-      const artifact = readEntries(dir, 'artifacts.json').find((a) => a?.id === id);
-      if (!artifact) return missing();
-      let fp;
-      if (artifact.referenceOnly) {
-        if (!artifact.sourcePath || !isAbsolute(artifact.sourcePath)) return missing();
-        fp = artifact.sourcePath;
-      } else {
-        const name = artifact.storedFilename;
-        if (!name || /[\\/:\0]|[. ]$/.test(name)) return missing();
-        fp = join(dir, 'artifacts', name);
-        if (realpathSync(fp) !== fp) return missing();
-      }
-      const sourceStat = await statAsync(fp);
-      if (!sourceStat.isFile()) return missing();
+      const entry = diskArtifact(dataDir, swarmId, id);
+      if (!entry?.fp) return missing();
+      const { dir, artifact, fp, sourceStat } = entry;
       let servePath = fp;
       let contentType = artifactTypes[extname(fp).toLowerCase()] || 'application/octet-stream';
       let isThumb = false;
@@ -616,13 +764,10 @@ app.api(
         'Cache-Control': cacheControl,
         ETag: etag,
       };
-      if (!rangeHeader && ifNoneMatch && ifNoneMatch.split(',').map((p) => p.trim().replace(/^W\//, '')).includes(etag)) {
-        return new Response('', { status: 304, headers: baseHeaders });
+      if (head) {
+        return new Response('', { status: 200, contentType, headers: { ...baseHeaders, 'Content-Length': String(st.size) } });
       }
-      const isVideo = contentType.startsWith('video/');
-      const openCap = isVideo ? VIDEO_OPEN_RANGE_MAX_BYTES : undefined;
-      const maxChunkCap = isVideo ? MAX_VIDEO_RANGE_CHUNK_BYTES : undefined;
-      const parsed = parseByteRange(rangeHeader, st.size, openCap, maxChunkCap);
+      const parsed = parseByteRange(rangeHeader, st.size, ARTIFACT_OPEN_RANGE_MAX_BYTES, MAX_ARTIFACT_RANGE_CHUNK_BYTES);
       if (parsed.kind === 'unsatisfiable') {
         return new Response('', {
           status: 416,
@@ -631,6 +776,7 @@ app.api(
       }
       if (parsed.kind === 'partial') {
         const slice = await readSlice(servePath, parsed.start, parsed.end);
+        if (slice.length !== parsed.end - parsed.start + 1) return missing();
         return new Response(slice, {
           status: 206,
           contentType,
@@ -641,24 +787,11 @@ app.api(
           },
         });
       }
-      if (isVideo && st.size > MAX_UNRANGED_VIDEO_BYTES) {
-        const errBody = JSON.stringify({
-          error: 'Video exceeds unranged transfer limit; request byte ranges',
-          sizeBytes: st.size,
-          maxUnrangedBytes: MAX_UNRANGED_VIDEO_BYTES,
-          chunkBytes: VIDEO_OPEN_RANGE_MAX_BYTES,
-        });
-        return new Response(errBody, {
-          status: 413,
-          contentType: 'application/json; charset=utf-8',
-          headers: {
-            ...baseHeaders,
-            'X-Artifact-Size': String(st.size),
-            'Content-Length': String(Buffer.byteLength(errBody)),
-          },
-        });
+      if (st.size > MAX_UNRANGED_ARTIFACT_BYTES) return artifactTooLarge(st.size, baseHeaders);
+      if (!rangeHeader && ifNoneMatch && ifNoneMatch.split(',').map((p) => p.trim().replace(/^W\//, '')).includes(etag)) {
+        return new Response('', { status: 304, headers: baseHeaders });
       }
-      const full = await readFileAsync(servePath);
+      const full = await readSlice(servePath, 0, st.size - 1);
       return new Response(full, {
         status: 200,
         contentType,

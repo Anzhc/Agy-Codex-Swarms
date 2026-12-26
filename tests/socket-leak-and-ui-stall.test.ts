@@ -1,16 +1,22 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { deflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { buildArtifactCacheHeaders, ensureImageThumbnailAsync, MAX_UNRANGED_VIDEO_BYTES, MAX_VIDEO_RANGE_CHUNK_BYTES, parseByteRange, VIDEO_OPEN_RANGE_MAX_BYTES } from '../src/server/artifact-media.js';
+import {
+  ARTIFACT_OPEN_RANGE_MAX_BYTES, buildArtifactCacheHeaders, DEFAULT_TEXT_PREVIEW_MAX_BYTES, ensureImageThumbnailAsync,
+  MAX_ARTIFACT_RANGE_CHUNK_BYTES, MAX_TEXT_PREVIEW_BYTES, MAX_UNRANGED_ARTIFACT_BYTES, MAX_UNRANGED_VIDEO_BYTES,
+  MAX_VIDEO_RANGE_CHUNK_BYTES, parseByteRange, VIDEO_OPEN_RANGE_MAX_BYTES,
+} from '../src/server/artifact-media.js';
 import { ControlIpcServer } from '../src/server/control-ipc.js';
 import { createAgyCodexSwarmsMcpServer, MAX_MCP_UI_RESPONSE_BYTES } from '../src/server/mcp-server.js';
 import { SwarmOrchestrator } from '../src/server/orchestrator.js';
+import type { SwarmArtifact, SwarmSnapshot } from '../src/server/types.js';
 import { createWorkerWorktreeAsync } from '../src/server/worktree-manager.js';
 import { withRepoWriteLocks } from '../src/server/worktree-runner.js';
 
@@ -226,6 +232,245 @@ test('ControlIpcServer /artifact-file serves Range/206, 416, HEAD, immutable Cac
   }
   orch.store.deleteArtifact(swarm.id, imgArt.id);
   assert.equal(existsSync(thumbFile), false, 'deleteArtifact should remove cached thumbnail too');
+});
+
+async function mediaFixture(t: TestContext) {
+  const workspace = makeTempDir(t, 'agy-artifact-limits-');
+  const dataDir = join(workspace, 'data');
+  const orch = new SwarmOrchestrator({ dataDir });
+  orch.ensureCodexReady = async () => {};
+  t.after(() => orch.shutdown());
+  const swarm = orch.initSwarm({ title: 'Preview limits', workspaceDir: workspace, worktreeRoot: null });
+  const submit = (kind: SwarmArtifact['kind'], title: string, summary?: string, body?: string | Buffer) => {
+    const path = body === undefined ? undefined : join(workspace, title);
+    if (path) writeFileSync(path, body!);
+    return orch.store.submitArtifact(swarm.id, { kind, title, worker: 'astra', group: null, summary, path });
+  };
+  const ipc = new ControlIpcServer(orch);
+  const info = await ipc.start();
+  t.after(() => ipc.stop());
+  const request = (path: string, method = 'GET', headers = {}) => fetch(info.url + path, {
+    method, headers: { Authorization: `Bearer ${info.token}`, ...headers },
+  });
+  return { workspace, dataDir, orch, swarmId: swarm.id, submit, ipc, request };
+}
+
+// Run the standalone sidecar handlers with just the host's registration/response API stubbed.
+async function boardRoutes(workspace: string, dataDir: string) {
+  const source = readFileSync(join(process.cwd(), 'plugin', 'sidecars', 'board', 'main.mjs'), 'utf8');
+  const fixture = join(workspace, 'board.mjs');
+  writeFileSync(fixture, source
+    .replace('process.env.AGY_CODEX_SWARMS_DATA_DIR', () => JSON.stringify(dataDir))
+    .replace("import { Response, SidecarApp } from 'sidecar_sdk';", `
+      export const routes = {};
+      class SidecarApp {
+        api(path, handler) { routes[path] = handler; }
+        page() {}
+        run() {}
+      }
+      class Response extends globalThis.Response {
+        constructor(body, { contentType, headers, status }) {
+          super(body, { status, headers: { ...headers, 'Content-Type': contentType } });
+        }
+      }
+    `));
+  const { routes } = await import(pathToFileURL(fixture).href);
+  return {
+    file: (data: object, req: object): Promise<Response> => routes['/api/artifact-file'](data, req),
+    text: (data: object): Promise<unknown> => routes['/api/artifact-text'](data),
+    snapshot: (data: object): Promise<SwarmSnapshot> => routes['/api/swarm'](data),
+  };
+}
+
+test('PNG, JSON and ZIP obey universal caps across IPC, sidecar proxy and offline fallback', async (t) => {
+  const { workspace, dataDir, submit, request, swarmId, ipc } = await mediaFixture(t);
+  const routes = await boardRoutes(workspace, dataDir);
+  const size = 5 * 1024 * 1024 + 11;
+  const artifacts = [
+    submit('image', 'render.png', '', Buffer.alloc(size, 0x89)),
+    submit('file', 'result.json', '', '"' + 'x'.repeat(size - 2) + '"'),
+    submit('file', 'binary.zip', '', Buffer.alloc(size, 0xff)),
+  ];
+  const check = async (get: (id: string, method: string, headers?: Record<string, string>) => Promise<Response>) => {
+    for (const { id } of artifacts) {
+      const head = await get(id, 'HEAD', { range: 'bytes=0-' });
+      assert.equal(head.status, 200);
+      assert.equal(head.headers.get('content-length'), String(size));
+      assert.equal((await head.arrayBuffer()).byteLength, 0);
+      const rejected = await get(id, 'GET');
+      assert.equal(rejected.status, 413);
+      assert.equal(rejected.headers.get('x-artifact-size'), String(size));
+      assert.equal(rejected.headers.get('content-type'), 'application/json; charset=utf-8');
+      const body = await rejected.text();
+      assert.equal(rejected.headers.get('content-length'), String(Buffer.byteLength(body)));
+      assert.deepEqual(JSON.parse(body), {
+        error: 'Artifact exceeds unranged transfer limit; request byte ranges',
+        sizeBytes: size, maxUnrangedBytes: 4 * 1024 * 1024, chunkBytes: 1024 * 1024,
+      });
+      for (const [range, start, bytes] of [
+        ['bytes=5-', 5, ARTIFACT_OPEN_RANGE_MAX_BYTES],
+        [`bytes=123-${size}`, 123, MAX_ARTIFACT_RANGE_CHUNK_BYTES],
+        [`bytes=-${size}`, size - MAX_ARTIFACT_RANGE_CHUNK_BYTES, MAX_ARTIFACT_RANGE_CHUNK_BYTES],
+      ] as const) {
+        const partial = await get(id, 'GET', { range });
+        assert.equal(partial.status, 206);
+        assert.equal(partial.headers.get('content-range'), `bytes ${start}-${start + bytes - 1}/${size}`);
+        assert.equal((await partial.arrayBuffer()).byteLength, bytes);
+      }
+    }
+  };
+  await check((id, method, headers) => request(`/artifact-file?swarmId=${swarmId}&id=${id}`, method, headers));
+  const sidecar = (id: string, method: string, headers?: Record<string, string>) =>
+    routes.file({ swarmId, id }, { method, headers });
+  await check(sidecar);
+  await ipc.stop();
+  await check(sidecar);
+  const exact = submit('file', 'exact.bin', '', Buffer.alloc(MAX_UNRANGED_ARTIFACT_BYTES));
+  const allowed = await sidecar(exact.id, 'GET');
+  assert.equal(allowed.status, 200);
+  assert.equal((await allowed.arrayBuffer()).byteLength, MAX_UNRANGED_ARTIFACT_BYTES);
+});
+
+test('artifact-text bounds UTF-8 previews, falls back to full stored summaries and skips binary files', async (t) => {
+  const { workspace, dataDir, submit, request, swarmId, ipc } = await mediaFixture(t);
+  const routes = await boardRoutes(workspace, dataDir);
+  // Nine ASCII bytes then three-byte code points. Both default and maximum limits bisect a character.
+  const json = submit('file', 'report.json', 'JSON', '{"data":"' + '文'.repeat(1_800_000) + '"}');
+  const summary = 's'.repeat(1023) + '🚀' + 'z'.repeat(92 * 1024 - 1027);
+  const report = submit('report', 'Summary', summary);
+  const binary = submit('file', 'archive.zip', 'ZIP', Buffer.alloc(5000, 0xff));
+  const missing = submit('report', 'removed.md', 'Still present', 'File');
+  rmSync(join(dataDir, 'swarms', swarmId, 'artifacts', missing.storedFilename!));
+  const preview = async (id: string, maxBytes?: number) => {
+    const qs = new URLSearchParams({ swarm_id: swarmId, id });
+    if (maxBytes !== undefined) qs.set('maxBytes', String(maxBytes));
+    const result = await request('/artifact-text?' + qs);
+    assert.equal(result.status, 200);
+    return result.json();
+  };
+  const expected = (a: SwarmArtifact) => ({
+    id: a.id, title: a.title, kind: a.kind, mimeType: a.mimeType,
+    summary: a.summary, sourcePath: a.sourcePath ?? null,
+  });
+  for (const [limit, bounded] of [[undefined, DEFAULT_TEXT_PREVIEW_MAX_BYTES], [9e6, MAX_TEXT_PREVIEW_BYTES], [1, 1024]] as const) {
+    const text = '{"data":"' + '文'.repeat(Math.floor((bounded - 9) / 3));
+    assert.deepEqual(await preview(json.id, limit), {
+      ...expected(json), source: 'file', sizeBytes: json.sizeBytes, binary: false, text,
+      returnedBytes: Buffer.byteLength(text), truncated: true,
+    });
+  }
+  assert.deepEqual(await preview(report.id), {
+    ...expected(report), source: 'summary', sizeBytes: 92 * 1024, binary: false, text: summary,
+    returnedBytes: 92 * 1024, truncated: false,
+  });
+  const shortReport = await preview(report.id, 1024);
+  assert.equal(shortReport.text, summary.slice(0, 1023));
+  assert.equal(shortReport.returnedBytes, 1023);
+  assert.equal(shortReport.truncated, true);
+  assert.equal((await preview(missing.id)).text, 'Still present');
+  assert.deepEqual(await preview(binary.id), {
+    ...expected(binary), source: 'none', sizeBytes: 5000, binary: true, text: null, returnedBytes: 0, truncated: false,
+  });
+  for (const query of [`swarmId=${swarmId}&id=unknown`, `swarmId=unknown&id=${report.id}`]) {
+    const result = await request('/artifact-text?' + query);
+    assert.equal(result.status, 404);
+    await result.text();
+  }
+  const cases = await Promise.all([json, report, binary, missing].map(async a =>
+    ({ params: { swarm_id: swarmId, id: a.id, maxBytes: 1024 }, expected: await preview(a.id, 1024) })));
+  for (const c of cases) assert.deepEqual(await routes.text(c.params), c.expected);
+  await ipc.stop();
+  for (const c of cases) assert.deepEqual(await routes.text(c.params), c.expected);
+});
+
+test('ui_artifact_content respects both the byte and character limits and handles reports without files', async (t) => {
+  const { orch, submit, swarmId, dataDir } = await mediaFixture(t);
+  const call = await connectMcp(t, orch);
+  const content = async (artifact: SwarmArtifact) => {
+    const result = await call('ui_artifact_content', { swarm_id: swarmId, artifact_id: artifact.id });
+    assert.ok(!result.isError);
+    return result.structuredContent as { text: string; sizeBytes: number; truncated: boolean };
+  };
+  const json = submit('file', 'results.json', '', '{"data":"' + '文'.repeat(1_800_000) + '"}');
+  const result = await content(json);
+  assert.equal(result.sizeBytes, json.sizeBytes);
+  assert.equal(result.truncated, true);
+  assert.equal(result.text, '{"data":"' + '文'.repeat(Math.floor((DEFAULT_TEXT_PREVIEW_MAX_BYTES - 9) / 3)));
+  const report = submit('report', 'Summary only', 'y'.repeat(92 * 1024));
+  const summary = await content(report);
+  assert.equal(summary.text, report.summary);
+  assert.equal(summary.truncated, false);
+  const missing = submit('report', 'deleted.txt', 'z'.repeat(200_000), 'File');
+  rmSync(join(dataDir, 'swarms', swarmId, 'artifacts', missing.storedFilename!));
+  const fallback = await content(missing);
+  assert.equal(fallback.text, 'z'.repeat(120_000));
+  assert.equal(fallback.truncated, true);
+});
+
+test('live and offline snapshots omit internal worker fields and trim summaries without changing worker detail or disk', async (t) => {
+  const { workspace, dataDir, orch, submit, request, swarmId, ipc } = await mediaFixture(t);
+  const routes = await boardRoutes(workspace, dataDir);
+  const summary = 'á'.repeat(399) + ' ' + 'rest'.repeat(23_000);
+  const report = submit('report', 'Long', summary);
+  const short = submit('report', 'Short', 's'.repeat(400));
+  const internal = {
+    lastAssistantMessage: 'details'.repeat(10_000), injectedContractVersions: { policy: 1 },
+    sharePaths: ['shared'], bridgedPaths: ['node_modules'],
+  };
+  const now = new Date().toISOString();
+  orch.store.upsertMember(swarmId, {
+    name: 'astra', role: 'worker', group: null, focus: 'preview', model: 'gpt-6.3-astra', effort: 'xhigh',
+    threadId: 'thread', activeTurnId: null, status: 'waiting', wakeMode: 'mentions', sandbox: 'workspace-write',
+    approvalMode: 'auto_review', workspaceMode: 'inherit', cwd: workspace, worktreePath: null, branchName: null,
+    lastReadSeq: 0, steps: 0, posts: 0, lastPostSeq: 0, lastPostTime: null, activity: null, activityKind: null,
+    tokenUsage: null, error: null, createdAt: now, updatedAt: now, killed: false, queuedMessages: [], ...internal,
+  }, { immediate: true });
+  const check = ({ swarm }: SwarmSnapshot) => {
+    assert.ok(swarm);
+    assert.equal(swarm.members[0].name, 'astra');
+    for (const key of Object.keys(internal)) assert.equal(Object.hasOwn(swarm.members[0], key), false, key);
+    const long = swarm.artifacts?.find(a => a.id === report.id);
+    assert.equal(long?.summary, 'á'.repeat(399) + '…');
+    assert.equal(long?.summaryTruncated, true);
+    assert.equal(long?.summaryBytes, Buffer.byteLength(summary, 'utf8'));
+    const exact = swarm.artifacts?.find(a => a.id === short.id);
+    assert.equal(exact?.summary, short.summary);
+    assert.equal(exact?.summaryTruncated, undefined);
+  };
+  const res = await request('/snapshot?swarmId=' + swarmId);
+  assert.equal(res.status, 200);
+  check(await res.json());
+  await ipc.stop();
+  check(await routes.snapshot({ swarmId }));
+  const detail = orch.getWorkerDetail({ swarmId, worker: 'astra' });
+  const disk = (file: string) => JSON.parse(readFileSync(join(dataDir, 'swarms', swarmId, file), 'utf8'));
+  const diskMember = disk('members.json').members.astra;
+  for (const [key, value] of Object.entries(internal)) {
+    assert.deepEqual(Reflect.get(detail.member, key), value);
+    assert.deepEqual(diskMember[key], value);
+  }
+  assert.equal(orch.store.getArtifact(swarmId, report.id)?.summary, summary);
+  assert.equal(disk('artifacts.json').find((a: SwarmArtifact) => a.id === report.id).summary, summary);
+});
+
+test('offline text preview refuses a redirected artifacts directory', async (t) => {
+  const { workspace, dataDir, submit, swarmId, ipc } = await mediaFixture(t);
+  const routes = await boardRoutes(workspace, dataDir);
+  const report = submit('file', 'safe.txt', '', 'Original');
+  await ipc.stop();
+  const artifacts = join(dataDir, 'swarms', swarmId, 'artifacts');
+  const elsewhere = join(workspace, 'elsewhere');
+  renameSync(artifacts, elsewhere);
+  writeFileSync(join(elsewhere, report.storedFilename!), 'Private content');
+  try {
+    symlinkSync(elsewhere, artifacts, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    if (process.env.AGY_CODEX_SWARMS_REQUIRE_JUNCTIONS === '1') throw error;
+    return t.skip('Directory links unavailable');
+  }
+  const response = await routes.text({ swarmId, id: report.id });
+  assert.ok(response instanceof Response);
+  assert.equal(response.status, 404);
 });
 
 test('Command Center omits activeSwarmId when drawer is closed, ignores appendWorkerEvent for etag, and preserves fleet previews on 110-member drawer', async (t) => {
@@ -482,10 +727,25 @@ test('Sidecar & Command Center UI guardrails prevent video socket leaks, poll we
   assert.ok(appSrc.includes("sinceSeq: String(range.sinceSeq)"));
   assert.ok(appSrc.includes("upToSeq: String(range.upToSeq)"));
 
-  // Command Center resilient boot + timeouts
+  // Command Center resilient boot + timeouts + bounded artifact text preview
   assert.ok(centerSrc.includes('withTimeout('));
   assert.ok(centerSrc.includes('POLL_STUCK_MS'));
   assert.ok(centerSrc.includes('ensureConnected()'));
+  assert.ok(centerSrc.includes('MAX_ARTIFACT_PREVIEW_CHARS'));
+  assert.ok(centerSrc.includes('summaryTruncated'));
+
+  // No auto-fetching report files on Reports grid cards; bounded text previews & chunked full-res images
+  assert.equal(appSrc.includes('loadReportBody('), false);
+  assert.ok(appSrc.includes('/api/artifact-text?'));
+  assert.ok(appSrc.includes('MAX_INLINE_RENDER_CHARS'));
+  assert.ok(appSrc.includes('IMAGE_CHUNK_BYTES'));
+  assert.ok(appSrc.includes('MAX_INLINE_IMAGE_PREVIEW_BYTES'));
+  assert.ok(appSrc.includes('res.status !== 413'));
+
+  // Standalone sidecar exposes /api/artifact-text and universal unranged transfer ceiling
+  const mainSrc = readFileSync(join(process.cwd(), 'plugin', 'sidecars', 'board', 'main.mjs'), 'utf8');
+  assert.ok(mainSrc.includes("'/api/artifact-text'"));
+  assert.ok(mainSrc.includes('MAX_UNRANGED_ARTIFACT_BYTES'));
 });
 
 test('withRepoWriteLocks deduplicates Windows case-variant repo paths without deadlocking and concurrent spawn+prune preserves fresh checkouts', async (t) => {

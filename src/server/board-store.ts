@@ -51,6 +51,14 @@ type StoredSwarm = SwarmMeta & {
   retiredWorktrees?: Array<string | { path?: string; worktreePath?: string }>;
 };
 
+export interface KilledWorktree {
+  swarmId: string;
+  workspaceDir: string;
+  worker: string;
+  worktreePath: string;
+  branchName: string | null;
+}
+
 interface SwarmSummaryCache {
   postCount: number;
   headSeq: number;
@@ -554,35 +562,43 @@ export class BoardStore {
     return [...this.loadErrors];
   }
 
-  readAllReferencedPathsFromDisk(): {
-    ok: boolean; paths: Set<string>; workspaceDirs: Set<string>; worktreeRoots: Set<string>; errors: string[];
-    worktreeRootOwners: Array<{ worktreeRoot: string; workspaceDir: string }>;
-  } {
-    const paths = new Set<string>();
+  readAllReferencedPathsFromDisk() {
+    return BoardStore.readWorktreeReferences(this.dataDir);
+  }
+
+  // The offline CLI must be able to inspect even an unindexed roster, without
+  // creating directories, restoring sessions or writing anything in dry runs.
+  static readWorktreeReferences(dataDir: string, offline = false,
+    target?: { swarmId: string; worker: string; worktreePath: string | null }) {
+    const swarmsDir = join(dataDir, 'swarms');
+    const indexPath = join(dataDir, 'index.json');
+    const protectedPaths = new Set<string>();
+    const killedWorktrees: KilledWorktree[] = [];
     const workspaceDirs = new Set<string>();
     const worktreeRoots = new Set<string>();
     const worktreeRootOwners: Array<{ worktreeRoot: string; workspaceDir: string }> = [];
     const errors: string[] = [];
     // A different live MCP server may have added a swarm since we loaded.
-    const swarmIds = new Set(this.readIndex(errors).swarmIds);
+    const swarmIds = new Set(BoardStore.readIndex(indexPath, errors).swarmIds);
     try {
       // A missing or partially written index must not make an existing roster
       // look orphaned. Include its references, but block destructive cleanup.
-      for (const entry of readdirSync(this.swarmsDir, { withFileTypes: true })) {
+      for (const entry of readdirSync(swarmsDir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) throw new Error('Cannot safely inspect redirected swarm ' + entry.name);
         if (swarmIds.has(entry.name) || !entry.isDirectory()) continue;
-        const file = join(this.swarmsDir, entry.name, 'members.json');
+        const file = join(swarmsDir, entry.name, 'members.json');
         if (lstatSync(file, { throwIfNoEntry: false })) {
-          errors.push(`${file} is missing from ${this.indexPath}`);
+          if (!offline) errors.push(`${file} is missing from ${indexPath}`);
           swarmIds.add(entry.name);
         }
       }
     } catch (err) {
-      errors.push(`${this.swarmsDir}: ${err}`);
+      if (!offline || (err as NodeJS.ErrnoException).code !== 'ENOENT') errors.push(`${swarmsDir}: ${err}`);
     }
     for (const id of swarmIds) {
-      const file = join(this.swarmDir(id), 'members.json');
+      const file = join(swarmsDir, id, 'members.json');
       try {
-        const swarm = this.readMembers(file);
+        const swarm = BoardStore.readMembers(file);
         if (swarm.worktreeRoot) {
           worktreeRoots.add(swarm.worktreeRoot);
           // A shared root needs validation against every owning workspace.
@@ -594,23 +610,45 @@ export class BoardStore {
         }
         if (swarm.workspaceDir) {
           workspaceDirs.add(swarm.workspaceDir);
-          paths.add(swarm.workspaceDir);
+          protectedPaths.add(swarm.workspaceDir);
         }
-        for (const member of Object.values(swarm.members)) {
-          if (member.worktreePath) paths.add(member.worktreePath);
-          if (member.killed !== true && member.cwd) paths.add(member.cwd);
+        for (const [worker, member] of Object.entries(swarm.members)) {
+          // Exclude only the selected roster entry, never every occurrence
+          // of its path. A second server may own the same path or a child.
+          if (target?.swarmId === id && target.worker === worker && target.worktreePath === member.worktreePath) {
+            if (!member.killed && member.cwd && member.cwd !== target.worktreePath) protectedPaths.add(member.cwd);
+            continue;
+          }
+          if (member.killed === true && member.worktreePath && swarm.workspaceDir) {
+            killedWorktrees.push({ swarmId: id, workspaceDir: swarm.workspaceDir, worker,
+              worktreePath: member.worktreePath, branchName: member.branchName ?? null });
+          } else if (member.worktreePath) protectedPaths.add(member.worktreePath);
+          if (member.killed !== true && member.cwd) protectedPaths.add(member.cwd);
         }
-        for (const path of swarm.retiredWorktreePaths ?? []) paths.add(path);
+        for (const path of swarm.retiredWorktreePaths ?? []) protectedPaths.add(path);
         for (const entry of swarm.retiredWorktrees ?? []) {
           const path = typeof entry === 'string' ? entry : entry.worktreePath ?? entry.path;
           if (!path || typeof path !== 'string') throw new Error('Invalid retired worktree path');
-          paths.add(path);
+          protectedPaths.add(path);
         }
       } catch (err) {
         errors.push(`${file}: ${err}`);
       }
     }
-    return { ok: errors.length === 0, paths, workspaceDirs, worktreeRoots, worktreeRootOwners, errors };
+    const paths = new Set([...protectedPaths, ...killedWorktrees.map(w => w.worktreePath)]);
+    return { ok: errors.length === 0, paths, protectedPaths, killedWorktrees, workspaceDirs, worktreeRoots, worktreeRootOwners, errors };
+  }
+
+  static clearKilledWorktree(dataDir: string, ref: KilledWorktree): void {
+    if (!ref.swarmId || /[/\\:\0]/.test(ref.swarmId) || ['.', '..'].includes(ref.swarmId)) throw new Error('Invalid swarm id');
+    const dir = join(dataDir, 'swarms', ref.swarmId);
+    const file = join(dir, 'members.json');
+    if (!lstatSync(dir).isDirectory() || !lstatSync(file).isFile()) throw new Error('Unsafe roster path ' + file);
+    const swarm = BoardStore.readMembers(file);
+    const member = swarm.members[ref.worker];
+    if (member?.killed !== true || member.worktreePath !== ref.worktreePath || (member.branchName ?? null) !== ref.branchName) return;
+    member.worktreePath = member.branchName = null;
+    atomicWriteJson(file, swarm);
   }
 
   getRevision(): number {
@@ -1621,7 +1659,7 @@ export class BoardStore {
   private saveIndex(): void {
     // Do not overwrite an unreadable index or drop swarms added by another server.
     const errors: string[] = [];
-    const disk = this.readIndex(errors);
+    const disk = BoardStore.readIndex(this.indexPath, errors);
     if (errors.length) throw new Error(errors[0]);
     this.index.swarmIds = [...new Set([...this.index.swarmIds, ...disk.swarmIds])];
     atomicWriteJson(this.indexPath, this.index, false);
@@ -1690,10 +1728,10 @@ export class BoardStore {
     }
   }
 
-  private readIndex(errors: string[]): IndexFile {
+  private static readIndex(indexPath: string, errors: string[]): IndexFile {
     try {
-      if (lstatSync(this.indexPath, { throwIfNoEntry: false })) {
-        const parsed = JSON.parse(readFileSync(this.indexPath, 'utf8')) as Partial<IndexFile>;
+      if (lstatSync(indexPath, { throwIfNoEntry: false })) {
+        const parsed = JSON.parse(readFileSync(indexPath, 'utf8')) as Partial<IndexFile>;
         if (!Array.isArray(parsed?.swarmIds) ||
             parsed.swarmIds.some(id => typeof id !== 'string' || !id.trim() || /[/\\:\0]/.test(id) || id === '.' || id === '..') ||
             (parsed.activeSwarmId != null && typeof parsed.activeSwarmId !== 'string')) {
@@ -1702,12 +1740,12 @@ export class BoardStore {
         return { activeSwarmId: parsed.activeSwarmId ?? null, swarmIds: parsed.swarmIds };
       }
     } catch (err) {
-      errors.push(`${this.indexPath}: ${err}`);
+      errors.push(`${indexPath}: ${err}`);
     }
     return { activeSwarmId: null, swarmIds: [] };
   }
 
-  private readMembers(file: string): StoredSwarm {
+  private static readMembers(file: string): StoredSwarm {
     const raw = JSON.parse(readFileSync(file, 'utf8')) as StoredSwarm;
     if (!raw?.members || typeof raw.members !== 'object' || Array.isArray(raw.members) ||
         (raw.workspaceDir != null && typeof raw.workspaceDir !== 'string') ||
@@ -1729,14 +1767,14 @@ export class BoardStore {
 
   private loadAll(): void {
     this.cleanupOrphanTemps(this.dataDir);
-    this.index = this.readIndex(this.loadErrors);
+    this.index = BoardStore.readIndex(this.indexPath, this.loadErrors);
 
     for (const swarmId of this.index.swarmIds) {
       const sDir = this.swarmDir(swarmId);
       this.cleanupOrphanTemps(sDir);
       const membersPath = join(sDir, 'members.json');
       try {
-        const raw = this.readMembers(membersPath);
+        const raw = BoardStore.readMembers(membersPath);
         if (raw.reportCounts) this.reportCounts.set(swarmId, raw.reportCounts);
         const meta: StoredSwarm = {
           id: raw.id ?? swarmId,

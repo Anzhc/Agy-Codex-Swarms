@@ -20,6 +20,7 @@ import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } fr
 import { promisify } from 'node:util';
 
 import { workerEnv } from './runtime-adapter.js';
+import type { KilledWorktree } from './board-store.js';
 import type { OwnershipMode, ShareDepsMode } from './types.js';
 
 export function normalizeRepoPath(p: string): string {
@@ -223,6 +224,8 @@ function shortSwarmId(swarmId: string): string {
 
 const BRANCH_PREFIX = 'agy-codex-swarms/';
 const LEGACY_BRANCH_PREFIX = 'oaiswarm/';
+export const JUNCTION_WORKTREE_LOCK_PREFIX = 'agy-codex-swarms:';
+export const JUNCTION_WORKTREE_LOCK_REASON = 'agy-codex-swarms: contains Windows NTFS junctions into main repo - NEVER run git worktree remove; use codex_swarm_worktree cleanup/prune or node dist/server/safe-worktree-rm.mjs';
 
 function isSwarmBranch(branch: string | null, shortSwarm?: string): branch is string {
   const scope = shortSwarm === undefined ? '' : shortSwarm + '/';
@@ -802,6 +805,20 @@ function bridgeDeps(
   }
 
   if (bridged.length > 0) {
+    if (process.platform === 'win32') {
+      try {
+        const entry = listLinkedWorktrees(workspaceDir).find(w => pathKey(w.path) === pathKey(worktreePath));
+        if (!entry || entry.isMain) throw new Error('Cannot identify linked worktree ' + worktreePath);
+        if (!entry.locked) {
+          const lock = runGit(workspaceDir, ['worktree', 'lock', '--reason', JUNCTION_WORKTREE_LOCK_REASON, worktreePath]);
+          if (!lock.ok) throw new Error('Cannot lock junctioned worktree: ' + lock.stderr);
+        }
+      } catch (error) {
+        // Do not hand out an unguarded checkout if Git cannot install the lock.
+        stripWorktreeReparsePoints(worktreePath);
+        throw error;
+      }
+    }
     writeJunctionManifest(worktreePath, bridged, containers);
   }
 
@@ -1171,6 +1188,7 @@ function prepareWorktree(params: CreateWorktreeParams, refs: ReturnType<typeof r
     cancelDeferredCleanup(worktreePath);
     const preclean = allowPreclean === true && pathExistsNoFollow(worktreePath);
     if (preclean) {
+      assertRemovalUnlocked(workspaceDir, worktreePath);
       if (worktreeRoot && !workerCheckoutMatches(workspaceDir, worktreePath, branchName)) {
         throw new Error('Refusing to pre-clean an unidentified directory in a custom worktree root.');
       }
@@ -1853,6 +1871,7 @@ function scheduleDeferredCleanup(
       timers.delete(timer);
       try {
         assertSafeWorktreeTarget(worktreePath, safety);
+        assertRemovalUnlocked(workspaceDir, worktreePath);
         if (directoryIdentity(worktreePath) !== identity) {
           cancelDeferredCleanup(worktreePath);
           return;
@@ -1905,6 +1924,7 @@ function removeDirectory(
   let identity: string | undefined;
   try {
     assertSafeWorktreeTarget(path, safety);
+    assertRemovalUnlocked(workspaceDir, path);
     const current = directoryIdentity(path);
     if (current && expectedIdentity && current !== expectedIdentity) {
       return { removed: false, note: 'Refusing to remove a replacement worktree.' };
@@ -1914,7 +1934,7 @@ function removeDirectory(
       return { removed: false, note: 'Refusing to remove an unidentified worktree directory.' };
     }
     identity = current; // Only verified directories qualify for retry or deferred removal.
-    if (identity) safeRemoveDirectoryTree(path);
+    safeRemoveDirectoryTree(path);
     if (pathExistsNoFollow(path)) return { removed: false, note: 'Worktree cleanup incomplete for ' + path };
   } catch (error) {
     const note = (error as Error).message;
@@ -1947,9 +1967,10 @@ export async function removeWorkerWorktreeAsync(
   branchName: string | null,
   forceDeleteBranch = false,
   opts?: RemovalOptions,
+  alreadyLocked = false,
 ): Promise<RemovalResult> {
   const safety = checkoutSafety(workspaceDir, worktreePath, branchName, opts);
-  return withRepoWriteLock(workspaceDir, async () => {
+  const execute = async () => {
     let note = '';
     if (worktreePath !== null) {
       let result = removeDirectory(worktreePath, safety, workspaceDir, branchName);
@@ -1967,7 +1988,8 @@ export async function removeWorkerWorktreeAsync(
       ? await runGitAsync(workspaceDir, ['branch', forceDeleteBranch ? '-D' : '-d', '--', branchName])
       : undefined;
     return removalResult(worktreePath, branchName, note, branch);
-  });
+  };
+  return alreadyLocked ? execute() : withRepoWriteLock(workspaceDir, execute);
 }
 
 export function removeWorkerWorktree(
@@ -2019,6 +2041,72 @@ function workerCheckoutMatches(workspaceDir: string, worktreePath: string, branc
 
 const listWorktrees = ['worktree', 'list', '--porcelain', '-z'];
 
+export interface LinkedWorktree {
+  path: string;
+  branch: string | null;
+  isMain: boolean;
+  locked: boolean;
+  lockReason: string | null;
+  isManagedLock: boolean;
+  prunable: boolean;
+}
+
+function parseWorktrees(repo: string, list: ReturnType<typeof runGit>): LinkedWorktree[] {
+  if (!list.ok || !list.stdout.startsWith('worktree ')) throw new Error(`Cannot inspect worktrees in ${repo}: ${list.stderr}`);
+  return list.stdout.split('\0\0').filter(Boolean).map((record, index) => {
+    const [path, ...attrs] = record.split('\0');
+    if (!path.startsWith('worktree ') || !isAbsolute(path.slice(9))) throw new Error('Invalid Git worktree record');
+    const ref = attrs.find(attr => attr.startsWith('branch refs/heads/'));
+    const lock = attrs.find(attr => attr === 'locked' || attr.startsWith('locked '));
+    const lockReason = lock?.startsWith('locked ') ? lock.slice('locked '.length) : null;
+    return {
+      path: resolve(path.slice(9)), branch: ref?.slice('branch refs/heads/'.length) ?? null,
+      isMain: index === 0, locked: lock !== undefined, lockReason,
+      isManagedLock: lockReason?.startsWith(JUNCTION_WORKTREE_LOCK_PREFIX) === true,
+      prunable: attrs.some(attr => attr === 'prunable' || attr.startsWith('prunable ')),
+    };
+  });
+}
+
+export function listLinkedWorktrees(repo: string): LinkedWorktree[] {
+  return parseWorktrees(repo, runGit(repo, listWorktrees));
+}
+
+function assertRemovalUnlocked(repo: string, target: string, expectedBranch?: string): void {
+  const physical = canonicalPath(target);
+  const entries = listLinkedWorktrees(repo);
+  if (expectedBranch && !entries.some(e => pathKey(e.path) === pathKey(target) && e.branch === expectedBranch)) {
+    throw new Error('Git worktree registration changed during cleanup');
+  }
+  for (const entry of entries) {
+    if (!entry.isMain && (!entry.locked || entry.isManagedLock)) continue;
+    if (atOrBelow(target, entry.path) || atOrBelow(physical, canonicalPath(entry.path))) {
+      throw new Error('Refusing to remove the main or a user-locked worktree: ' + entry.path);
+    }
+  }
+}
+
+// These are called only after successful, no-follow directory removal. Read the
+// lock again here, never authorize an unlock from the initial cleanup snapshot.
+function unlockArgs(entry: LinkedWorktree): string[] {
+  // Git for Windows may no longer canonicalize backslashes after the bucket
+  // has disappeared. Match the spelling from worktree list, including case.
+  return ['worktree', 'unlock', entry.path.split(sep).join('/')];
+}
+
+export function unlockManagedWorktreeLock(workspaceDir: string, worktreePath: string): boolean {
+  const entry = listLinkedWorktrees(workspaceDir).find(w => pathKey(w.path) === pathKey(worktreePath));
+  if (pathExistsNoFollow(worktreePath) || entry?.isMain) return false;
+  return !entry?.locked || (entry.isManagedLock && runGit(workspaceDir, unlockArgs(entry)).ok);
+}
+
+export async function unlockManagedWorktreeLockAsync(workspaceDir: string, worktreePath: string): Promise<boolean> {
+  const entries = parseWorktrees(workspaceDir, await runGitAsync(workspaceDir, listWorktrees));
+  const entry = entries.find(w => pathKey(w.path) === pathKey(worktreePath));
+  if (pathExistsNoFollow(worktreePath) || entry?.isMain) return false;
+  return !entry?.locked || (entry.isManagedLock && (await runGitAsync(workspaceDir, unlockArgs(entry))).ok);
+}
+
 // Even without --expire, plain Git prune can discard an offline checkout.
 // Git has no path filter for prune, so require all prunable records to be ours.
 function pruneIsScoped(list: ReturnType<typeof runGit>, removed: string[]): boolean {
@@ -2033,26 +2121,31 @@ function pruneIsScoped(list: ReturnType<typeof runGit>, removed: string[]): bool
 }
 
 function pruneRemovedWorktrees(repo: string, paths: string[]): boolean {
-  return pruneIsScoped(runGit(repo, listWorktrees), paths) && runGit(repo, ['worktree', 'prune']).ok;
+  try {
+    const unlocked = paths.filter(path => unlockManagedWorktreeLock(repo, path));
+    return unlocked.length > 0 && pruneIsScoped(runGit(repo, listWorktrees), unlocked) &&
+      runGit(repo, ['worktree', 'prune']).ok && unlocked.length === paths.length;
+  } catch {
+    return false;
+  }
 }
 
 async function pruneRemovedWorktreeAsync(repo: string, path: string): Promise<boolean> {
-  return pruneIsScoped(await runGitAsync(repo, listWorktrees), [path]) &&
-    (await runGitAsync(repo, ['worktree', 'prune'])).ok;
+  try {
+    return await unlockManagedWorktreeLockAsync(repo, path) &&
+      pruneIsScoped(await runGitAsync(repo, listWorktrees), [path]) &&
+      (await runGitAsync(repo, ['worktree', 'prune'])).ok;
+  } catch {
+    return false;
+  }
 }
 
 function linkedWorktrees(repo: string, locked?: Set<string>): Map<string, string> {
-  const list = runGit(repo, listWorktrees);
   const branches = new Map<string, string>();
-  if (!list.ok) throw new Error(`Cannot inspect worktrees in ${repo}: ${list.stderr}`);
-  for (const [index, record] of list.stdout.split('\0\0').entries()) {
-    const [path, ...attrs] = record.split('\0');
-    if (!path.startsWith('worktree ')) continue;
-    const key = pathKey(path.slice(9));
-    if (index === 0 || attrs.some(attr => attr === 'locked' || attr.startsWith('locked '))) locked?.add(key);
-    if (index === 0) continue; // The main checkout is never a worker.
-    const ref = attrs.find(attr => attr.startsWith('branch refs/heads/'));
-    if (ref) branches.set(key, ref.slice('branch refs/heads/'.length));
+  for (const entry of listLinkedWorktrees(repo)) {
+    const key = pathKey(entry.path);
+    if (entry.isMain || !isSwarmBranch(entry.branch) || (entry.locked && !entry.isManagedLock)) locked?.add(key);
+    if (!entry.isMain && entry.branch) branches.set(key, entry.branch);
   }
   return branches;
 }
@@ -2154,6 +2247,24 @@ export function resetWorktreeToHead(params: {
   return { ok: true, branchName, baseBranch, resetTo, summary: `Reset ${branchName} to ${resetTo}.` };
 }
 
+interface DirtyWorktree {
+  path: string;
+  branch: string | null;
+  worker?: string;
+  dirtyFiles: number;
+  unmergedCommits: number;
+  reason: string;
+}
+
+interface CleanupDetail extends Partial<DirtyWorktree> {
+  path: string;
+  branch: string | null;
+  locked?: boolean;
+  lockReason?: string | null;
+  action: 'candidate' | 'removed' | 'protected' | 'skipped' | 'failed' | 'missing';
+  branchNote?: string;
+}
+
 export interface WorktreePruneResult {
   removedCount: number;
   freedBytes: number;
@@ -2161,6 +2272,10 @@ export interface WorktreePruneResult {
   prunedGitWorktrees: boolean;
   dryRun?: boolean;
   candidates?: string[];
+  skippedDirty?: DirtyWorktree[];
+  cleanedWorkers?: string[];
+  cleanedWorktrees?: KilledWorktree[];
+  details?: CleanupDetail[];
   summary: string;
 }
 
@@ -2192,7 +2307,7 @@ export function directoryBytes(rootPath: string): number {
   return bytes;
 }
 
-export function pruneWorktrees(params: {
+export interface WorktreePruneOptions {
   dataDir: string;
   worktreeRoots?: Iterable<string>;
   workspaceDirs: string[];
@@ -2201,8 +2316,208 @@ export function pruneWorktrees(params: {
   swarmId?: string;
   dryRun?: boolean;
   forceDeleteBranches?: boolean;
-}): WorktreePruneResult {
+  workspaceDir?: string;
+  includeKilled?: boolean;
+  swarmWorkspaceDir?: string;
+  killedWorktrees?: KilledWorktree[];
+  force?: boolean;
+  paths?: string[];
+  deleteBranches?: boolean;
+}
+
+export function pruneWorktrees(params: WorktreePruneOptions): WorktreePruneResult {
+  if (params.includeKilled) return cleanupDeadRepoWorktrees(params);
   return pruneDirectories(params, true);
+}
+
+function repoRoot(dir: string): string {
+  const top = runGit(dir, ['rev-parse', '--show-toplevel']);
+  if (!dir.trim() || !top.ok || !top.stdout) throw new Error('Cannot resolve Git workspace ' + dir);
+  return canonicalPath(top.stdout);
+}
+
+function inspectDeadWorktree(repo: string, path: string, branch: string, missing: boolean, worker?: string): DirtyWorktree {
+  // A killed checkout may already be gone. Its branch can still contain work.
+  const status = missing ? { ok: true, stdout: '', stderr: '' } : runGit(path, ['--no-optional-locks', ...statusArgs]);
+  const operation = missing ? null : hasGitOperationInProgress(path);
+  const ahead = runGit(repo, ['rev-list', '--count', 'HEAD..refs/heads/' + branch]);
+  if (!status.ok || operation === 'unknown Git state' || !ahead.ok || !/^\d+$/.test(ahead.stdout)) {
+    throw new Error('Cannot verify Git state: ' + (status.stderr || ahead.stderr || operation));
+  }
+  const dirtyFiles = status.stdout.split('\0').filter(Boolean).length;
+  const unmergedCommits = Number(ahead.stdout);
+  const reason = [
+    dirtyFiles && 'uncommitted changes', unmergedCommits && 'unmerged commits',
+    operation && 'Git operation in progress: ' + operation,
+  ].filter(Boolean).join(', ');
+  return { path, branch, ...(worker ? { worker } : {}), dirtyFiles, unmergedCommits, reason };
+}
+
+// Opt-in cleanup uses Git's actual linked checkout list. No directory layout,
+// including a legacy plugin bucket, is sufficient evidence of ownership.
+export function cleanupDeadRepoWorktrees(params: WorktreePruneOptions): WorktreePruneResult {
+  const { dryRun, swarmId, workspaceDir, killedWorktrees = [] } = params;
+  const scope = swarmId === undefined ? undefined : shortSwarmId(swarmId);
+  if (scope === '' || !params.dataDir.trim()) throw new Error('Invalid data directory or swarm ID');
+  const requested = params.paths && new Map(params.paths.map(path => [pathKey(path), resolve(path)]));
+  const candidates: string[] = [], stillLocked: string[] = [];
+  const skippedDirty: DirtyWorktree[] = [], details: CleanupDetail[] = [];
+  const cleanedWorktrees: KilledWorktree[] = [];
+  let removedCount = 0, freedBytes = 0, prunedGitWorktrees = false;
+
+  const roots = new Map<string, string>();
+  const workspaceRoots = new Map<string, string>();
+  const target = workspaceDir === undefined ? undefined : pathKey(repoRoot(workspaceDir));
+  const swarmTarget = params.swarmWorkspaceDir === undefined ? undefined : pathKey(repoRoot(params.swarmWorkspaceDir));
+  const protect = new Set<string>();
+  for (const paths of [params.activeWorktreePaths, params.protectedPaths ?? [], params.worktreeRoots ?? [],
+    params.workspaceDirs, [params.dataDir, join(params.dataDir, 'worktrees')]]) {
+    for (const path of paths) {
+      if (!path) continue;
+      protect.add(pathKey(path));
+      protect.add(pathKey(canonicalPath(path)));
+    }
+  }
+  for (const dir of new Set([...params.workspaceDirs, ...(workspaceDir ? [workspaceDir] : [])])) {
+    let root: string;
+    try { root = repoRoot(dir); } catch { continue; } // Swarms can use non-Git workspaces.
+    const key = pathKey(root);
+    workspaceRoots.set(pathKey(dir), key);
+    protect.add(key);
+    if ((!target || key === target) && (!swarmTarget || key === swarmTarget)) roots.set(key, root);
+  }
+  if (target && !roots.has(target)) throw new Error('Workspace does not match swarm or changed during cleanup');
+  const refs = new Map<string, KilledWorktree[]>();
+  for (const ref of killedWorktrees) {
+    const key = pathKey(ref.worktreePath);
+    const root = workspaceRoots.get(pathKey(ref.workspaceDir));
+    if (!root || !roots.has(root) || (swarmId !== undefined && swarmId !== ref.swarmId)) {
+      protect.add(key);
+      protect.add(pathKey(canonicalPath(ref.worktreePath)));
+      continue;
+    }
+    const group = refs.get(key) ?? [];
+    group.push(ref);
+    refs.set(key, group);
+  }
+  const containsProtected = (path: string) => [...protect].some(keep => atOrBelow(path, keep));
+  const repos = [...roots].map(([key, repo]) => {
+    const common = runGit(repo, ['rev-parse', '--git-common-dir']);
+    if (!common.ok || !common.stdout) throw new Error('Cannot verify Git common directory for ' + repo);
+    const gitDir = canonicalPath(resolve(repo, common.stdout));
+    const entries = listLinkedWorktrees(repo);
+    protect.add(gitDir);
+    for (const e of entries) {
+      if (e.isMain || !isSwarmBranch(e.branch, scope) || (e.locked && !e.isManagedLock)) {
+        protect.add(e.path);
+        protect.add(canonicalPath(e.path));
+      }
+    }
+    return { key, repo, gitDir, entries };
+  });
+
+  for (const { key: repoKey, repo, gitDir, entries } of repos) {
+    const removed: CleanupDetail[] = [];
+    for (const entry of entries) {
+      const { path, branch, locked, lockReason } = entry;
+      const key = pathKey(path);
+      if (requested ? !requested.delete(key) : entry.isMain || !isSwarmBranch(branch, scope)) continue;
+      const owners = refs.get(key) ?? [];
+      const detail: CleanupDetail = { path, branch, locked, lockReason, action: 'protected' };
+      details.push(detail);
+      try {
+        if (entry.isMain) { detail.reason = 'Main checkout'; continue; }
+        if (!isSwarmBranch(branch, scope)) { detail.reason = 'Not a swarm branch in scope'; continue; }
+        if (locked && !entry.isManagedLock) { detail.reason = 'User-locked worktree'; continue; }
+        if (containsProtected(path) || entries.some(other => other !== entry && atOrBelow(path, other.path))) {
+          detail.reason = 'Live worker, protected path or nested worktree';
+          continue;
+        }
+        if (owners.some(ref => workspaceRoots.get(pathKey(ref.workspaceDir)) !== repoKey ||
+            (ref.branchName !== null && ref.branchName !== branch))) throw new Error('Worker registration mismatch');
+        checkRootDirectory(path); // Reject .git, alternate streams and redirected ancestors.
+        if (isQuarantine(path) || atOrBelow(gitDir, path)) throw new Error('Unsafe worktree path');
+        const identity = directoryIdentity(path);
+        if (!identity) {
+          // Never prune a merely offline registration discovered during a sweep.
+          if (!owners.length || requested) { detail.reason = 'Missing checkout'; continue; }
+          detail.action = 'missing';
+        } else if (!workerCheckoutMatches(repo, path, branch)) {
+          throw new Error('Unverified linked checkout');
+        }
+        const bytes = directoryBytes(path);
+        const status = inspectDeadWorktree(repo, path, branch, !identity, owners[0]?.worker);
+        Object.assign(detail, status);
+        if (status.reason && params.force !== true) {
+          skippedDirty.push(status);
+          detail.action = 'skipped';
+          continue;
+        }
+        if (dryRun) {
+          if (identity) {
+            candidates.push(path);
+            detail.action = 'candidate';
+          }
+        } else {
+          assertRemovalUnlocked(repo, path, branch);
+          checkRootDirectory(path);
+          if (directoryIdentity(path) !== identity) throw new Error('Checkout changed during cleanup');
+          safeRemoveDirectoryTree(path);
+          if (pathExistsNoFollow(path)) throw new Error('Worktree cleanup incomplete');
+          cancelDeferredCleanup(path);
+          invalidateWorktreeDiffCache(path);
+          if (identity) {
+            detail.action = 'removed';
+            removedCount++;
+            cleanedWorktrees.push(...owners);
+          }
+          removed.push(detail);
+        }
+        freedBytes += bytes;
+      } catch (err) {
+        detail.action = 'failed';
+        detail.reason = (err as Error).message;
+        stillLocked.push(path);
+      }
+    }
+    if (!dryRun && removed.length) {
+      const pruned = pruneRemovedWorktrees(repo, removed.map(d => d.path));
+      if (pruned) prunedGitWorktrees = true;
+      for (const d of removed) {
+        if (!pruned) {
+          d.branchNote = 'Git metadata prune deferred';
+          continue;
+        }
+        if (d.action === 'missing') cleanedWorktrees.push(...(refs.get(pathKey(d.path)) ?? []));
+        if (params.deleteBranches !== false && d.branch) {
+          // Git -d can use an upstream instead of the workspace HEAD.
+          d.branchNote = d.unmergedCommits && !params.forceDeleteBranches
+            ? 'Kept unmerged branch ' + d.branch
+            : removeTeamIntegrationBranch(repo, d.branch, params.forceDeleteBranches === true).note;
+        }
+      }
+    }
+    // A previous cleanup may have already removed the registration.
+    if (!dryRun && !requested) for (const [key, owners] of refs) {
+      if (!entries.some(e => pathKey(e.path) === key) && !containsProtected(key) && !pathExistsNoFollow(key)) {
+        cleanedWorktrees.push(...owners.filter(ref => workspaceRoots.get(pathKey(ref.workspaceDir)) === repoKey &&
+          isSwarmBranch(ref.branchName, scope)));
+      }
+    }
+  }
+  for (const path of requested?.values() ?? []) {
+    details.push({ path, branch: null, action: 'failed', reason: 'Not a verified linked worktree of the repository' });
+    stillLocked.push(path);
+  }
+  const summary = dryRun ? `Would remove ${candidates.length} dead worktrees, freeing ${freedBytes} bytes.`
+    : `Removed ${removedCount} dead worktrees, freed ${freedBytes} bytes.`;
+  return {
+    removedCount, freedBytes, stillLocked, prunedGitWorktrees, skippedDirty, details,
+    cleanedWorktrees, cleanedWorkers: cleanedWorktrees.map(ref => ref.worker),
+    ...(dryRun ? { dryRun: true, candidates } : {}),
+    summary: summary + (skippedDirty.length ? ` Skipped ${skippedDirty.length} dirty/unmerged or in-progress worktrees.` : '') +
+      (stillLocked.length ? ` ${stillLocked.length} failed verification or cleanup.` : ''),
+  };
 }
 
 function pruneDirectories(params: Parameters<typeof pruneWorktrees>[0], measure: boolean): WorktreePruneResult {
@@ -2225,6 +2540,8 @@ function pruneDirectories(params: Parameters<typeof pruneWorktrees>[0], measure:
   const scope = params.swarmId === undefined ? undefined : shortSwarmId(params.swarmId);
   if (!dataDir.trim() || scope === '') throw new Error('Invalid data directory or swarm ID');
   const repos = new Set(params.workspaceDirs.filter(Boolean).map(pathKey));
+  const scopedRepo = params.workspaceDir === undefined ? undefined : repoRoot(params.workspaceDir);
+  if (scopedRepo) repos.add(pathKey(scopedRepo));
   const protectedSet = new Set<string>();
   const protect = (path: string) => {
     if (!path) return;
@@ -2263,6 +2580,8 @@ function pruneDirectories(params: Parameters<typeof pruneWorktrees>[0], measure:
       }
       assertSafeWorktreeTarget(path, safety);
       const branch = branches.get(key) ?? branches.get(physical);
+      if (scopedRepo && (!branch || pathKey(repoRoot(branch.repo)) !== pathKey(scopedRepo))) return;
+      if (branch && !isSwarmBranch(branch.branch, scope)) return;
       if (safety.worktreeRoot) {
         // A custom root can contain unrelated projects. Directory depth alone
         // is never proof of ownership outside the private data directory.
@@ -2279,7 +2598,9 @@ function pruneDirectories(params: Parameters<typeof pruneWorktrees>[0], measure:
         candidates.push(path);
       } else {
         assertSafeWorktreeTarget(path, safety);
+        if (branch) assertRemovalUnlocked(branch.repo, path, branch.branch);
         safeRemoveDirectoryTree(path);
+        if (pathExistsNoFollow(path)) throw new Error('Worktree cleanup incomplete');
         cancelDeferredCleanup(path);
         invalidateWorktreeDiffCache(path);
         removedCount++;
@@ -2308,7 +2629,7 @@ function pruneDirectories(params: Parameters<typeof pruneWorktrees>[0], measure:
         checkReparsePoint(childPath, child.isSymbolicLink(), st.isSymbolicLink());
         if (st.isDirectory() && !st.isSymbolicLink()) remove(childPath, safety);
       }
-      if (!dryRun && (!safety.worktreeRoot || removedCount > before) && !roots.has(pathKey(path)) && !readdirSync(path).length) {
+      if (!dryRun && ((!safety.worktreeRoot && !scopedRepo) || removedCount > before) && !roots.has(pathKey(path)) && !readdirSync(path).length) {
         assertSafeWorktreeTarget(path, safety);
         rmdirSync(path);
       }

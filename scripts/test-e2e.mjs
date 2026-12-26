@@ -58,7 +58,8 @@ async function main() {
     assert.ok(existsSync(join(pluginRoot, 'dist', 'server', 'worker-bridge-mcp.mjs')), 'Missing worker-bridge-mcp.mjs');
     assert.ok(existsSync(join(pluginRoot, 'dist', 'server', 'wait-watcher.mjs')), 'Missing wait-watcher.mjs');
     assert.ok(existsSync(join(pluginRoot, 'dist', 'server', 'worktree-worker.mjs')), 'Missing worktree-worker.mjs');
-    console.log('5. Verified per-chat Sidecar files, worker-bridge-mcp.mjs, wait-watcher.mjs, and worktree-worker.mjs installed');
+    assert.ok(existsSync(join(pluginRoot, 'dist', 'server', 'safe-worktree-rm.mjs')), 'Missing safe-worktree-rm.mjs');
+    console.log('5. Verified per-chat Sidecar files, worker-bridge-mcp.mjs, wait-watcher.mjs, worktree-worker.mjs and safe-worktree-rm.mjs installed');
 
     // Verify loopback Control IPC server started and scopes strictly by conversationId
     const ctrlPath = join(tempData, 'control.json');

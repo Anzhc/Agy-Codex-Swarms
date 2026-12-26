@@ -3960,6 +3960,33 @@ option { background-color: var(--bg-2); color: var(--fg); }
   margin-top: 6px;
   flex-wrap: wrap;
 }
+.doc-truncation,
+.artifact-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--fg-2);
+}
+.doc-truncation span { margin-right: auto; }
+.artifact-notice {
+  justify-content: center;
+  padding: 24px 16px;
+  text-align: center;
+}
+.artifact-notice strong {
+  flex-basis: 100%;
+  color: var(--fg);
+  font-size: 13px;
+}
+.doc-viewer:has(.doc-truncation, .artifact-notice, .video-too-large) .doc-toolbar [data-open-file],
+.compare .image-notice:empty,
+.compare:has(.artifact-notice) :is(.compare-controls, .curtain) { display: none; }
 .modal-card:has(.compare, .lightbox, video, .doc-viewer) {
   max-width: min(980px, 94vw);
   width: min(980px, 94vw);

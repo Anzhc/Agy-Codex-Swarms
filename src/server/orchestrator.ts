@@ -43,6 +43,7 @@ import type {
   PendingApproval,
   QuotaSnapshot,
   SandboxMode,
+  SwarmArtifact,
   SwarmGroup,
   SwarmMember,
   SwarmMeta,
@@ -67,13 +68,13 @@ import {
   getWorktreeDiffAsync,
   invalidateWorktreeDiffCache,
   mergeWorkerWorktree,
-  removeWorkerWorktreeAsync,
   syncWorkerWorktree,
   syncWorktreeFromWorker,
   validateWorktreeRoot,
   type WorktreeDiffResult,
   type WorktreeMergeResult,
   type WorktreePruneResult,
+  type WorktreePruneOptions,
   type WorktreeSyncResult,
   type WorktreeSyncFromWorkerResult,
 } from './worktree-manager.js';
@@ -83,6 +84,7 @@ import {
   mergeManyWorktreesAsync,
   mergeWorkerWorktreeAsync,
   pruneWorktreesAsync,
+  removeWorkerCheckoutAsync,
   removeTeamIntegrationBranchAsync,
   resetWorktreeToHeadAsync,
   shutdownWorktreeRunner,
@@ -91,6 +93,19 @@ import {
   validateWorktreeRootAsync,
   withRepoWriteLocks,
 } from './worktree-runner.js';
+
+const SNAPSHOT_ARTIFACT_SUMMARY_MAX_CHARS = 400;
+
+export function snapshotArtifact(artifact: SwarmArtifact): SwarmArtifact {
+  const { summary } = artifact;
+  if (!summary || summary.length <= SNAPSHOT_ARTIFACT_SUMMARY_MAX_CHARS) return artifact;
+  return {
+    ...artifact,
+    summary: summary.slice(0, SNAPSHOT_ARTIFACT_SUMMARY_MAX_CHARS).trimEnd() + '…',
+    summaryTruncated: true,
+    summaryBytes: Buffer.byteLength(summary, 'utf8'),
+  };
+}
 
 const WORKER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const RESERVED_NAMES = new Set(['all', 'coordinator', 'user', 'system']);
@@ -442,7 +457,22 @@ type WorkerSettings = SwarmMember & {
   contracts?: string[]; nodePath?: string; bridgedPaths?: string[]; queuedImages?: RuntimeImageInput[];
   injectedContractVersions?: Record<string, number>;
 };
-type SwarmWithRetiredPaths = SwarmMeta & { retiredWorktreePaths?: string[] };
+type SwarmWithRetiredPaths = SwarmMeta & {
+  retiredWorktreePaths?: string[];
+  retiredWorktrees?: Array<string | { path?: string; worktreePath?: string }>;
+};
+type PruneOptions = Pick<WorktreePruneOptions, 'swarmId' | 'workspaceDir' | 'forceDeleteBranches' | 'dryRun' | 'includeKilled' | 'force'>;
+type CleanupResult = { removed: boolean; deferred?: boolean; note: string };
+type CleanupOptions = { swarmId?: string; forceDeleteBranch?: boolean };
+
+function retiredPaths(swarm: SwarmWithRetiredPaths) {
+  const paths = [...(swarm.retiredWorktreePaths ?? [])];
+  for (const item of swarm.retiredWorktrees ?? []) {
+    const path = typeof item === 'string' ? item : item.worktreePath ?? item.path;
+    if (path) paths.push(path);
+  }
+  return paths;
+}
 type BoundProposal = SplitProposal & { proposerThreadId: string | null; proposerCreatedAt: string };
 
 // Remember only the contracts that fit in the prompt. Older workers persisted this as seenContracts.
@@ -2651,9 +2681,9 @@ export class SwarmOrchestrator extends EventEmitter {
   }
 
   private async removeMemberWorktree(swarm: SwarmMeta, member: SwarmMember, force: boolean) {
-    return removeWorkerWorktreeAsync(swarm.workspaceDir, member.worktreePath, member.branchName, force, {
-      dataDir: this.dataDir, worktreeRoot: this.revalidateWorktreeRoot(swarm),
-      protectedPaths: this.collectProtectedPaths(member),
+    return removeWorkerCheckoutAsync(swarm.workspaceDir, member.worktreePath, member.branchName, force, {
+      dataDir: this.dataDir, worktreeRoot: await this.revalidateWorktreeRootAsync(swarm),
+      protectedPaths: this.collectProtectedPaths(swarm.id, member),
     });
   }
 
@@ -2750,17 +2780,17 @@ export class SwarmOrchestrator extends EventEmitter {
       'system');
   }
 
-  private collectProtectedPaths(target?: SwarmMember, disk = this.store.readAllReferencedPathsFromDisk()) {
-    const paths = new Set(disk.workspaceDirs);
-    // Individual cleanup must not delete a directory that contains another
-    // swarm's root. During prune, the manager protects scan roots separately.
-    if (target) for (const root of disk.worktreeRoots) paths.add(root);
-    for (const path of disk.paths) if (path !== target?.worktreePath) paths.add(path);
+  private collectProtectedPaths(swarmId: string, target: SwarmMember) {
+    const disk = BoardStore.readWorktreeReferences(this.dataDir, false, {
+      swarmId, worker: target.name, worktreePath: target.worktreePath,
+    });
+    if (!disk.ok) throw new Error('Cannot verify worker state. ' + disk.errors.join(' '));
+    const paths = new Set([...disk.paths, ...disk.worktreeRoots]);
     for (const { id } of this.store.listSwarms()) {
       const swarm: SwarmWithRetiredPaths = this.requireSwarm(id);
       paths.add(swarm.workspaceDir);
-      if (target && swarm.worktreeRoot) paths.add(swarm.worktreeRoot);
-      for (const path of swarm.retiredWorktreePaths ?? []) paths.add(path);
+      if (swarm.worktreeRoot) paths.add(swarm.worktreeRoot);
+      for (const path of retiredPaths(swarm)) paths.add(path);
       for (const member of Object.values(swarm.members)) {
         if (member !== target && member.worktreePath) paths.add(member.worktreePath);
         if (!member.killed && (member !== target || member.cwd !== target.worktreePath)) paths.add(member.cwd);
@@ -2769,7 +2799,56 @@ export class SwarmOrchestrator extends EventEmitter {
     return paths;
   }
 
-  pruneWorktrees(params: { swarmId?: string; forceDeleteBranches?: boolean; dryRun?: boolean } = {}): WorktreePruneResult {
+  private preparePrune(params: PruneOptions, disk: ReturnType<BoardStore['readAllReferencedPathsFromDisk']>,
+    swarms: SwarmWithRetiredPaths[], worktreeRoots: Set<string>) {
+    // Union the disk and in-memory protections. Subtracting killed paths from
+    // the old set would also erase another worker's cwd or retired checkout.
+    const activeWorktreePaths = new Set(params.includeKilled ? disk.protectedPaths : disk.paths);
+    const workspaceDirs = new Set(disk.workspaceDirs);
+    const killed = new Map(disk.killedWorktrees.map(ref => [JSON.stringify(ref), ref]));
+    const reserved: SwarmMember[] = [];
+    for (const swarm of swarms) {
+      workspaceDirs.add(swarm.workspaceDir);
+      for (const path of retiredPaths(swarm)) activeWorktreePaths.add(path);
+      for (const member of Object.values(swarm.members)) {
+        const busy = this.stopping.has(member) || this.removing.has(member) || this.activeVerifiers.has(`${swarm.id}:${member.name}`);
+        if (busy || !member.killed) activeWorktreePaths.add(member.cwd);
+        if (!member.worktreePath) continue;
+        if (!params.includeKilled || !member.killed || busy || (params.swarmId && params.swarmId !== swarm.id)) {
+          activeWorktreePaths.add(member.worktreePath);
+          continue;
+        }
+        const ref = { swarmId: swarm.id, workspaceDir: swarm.workspaceDir, worker: member.name,
+          worktreePath: member.worktreePath, branchName: member.branchName };
+        killed.set(JSON.stringify(ref), ref);
+        if (!params.dryRun) reserved.push(member);
+      }
+    }
+    const request: WorktreePruneOptions = {
+      ...params, dataDir: this.dataDir, worktreeRoots, workspaceDirs: [...workspaceDirs], activeWorktreePaths,
+      swarmWorkspaceDir: params.swarmId && params.includeKilled ? this.requireSwarm(params.swarmId).workspaceDir : undefined,
+      killedWorktrees: params.includeKilled ? [...killed.values()] : undefined,
+    };
+    // Prevent a respawn from reusing a name while the worker thread cleans it.
+    for (const member of reserved) this.removing.add(member);
+    return { request, release: () => { for (const member of reserved) this.removing.delete(member); } };
+  }
+
+  private finishPrune(result: WorktreePruneResult): WorktreePruneResult {
+    if (result.dryRun) return result;
+    for (const ref of result.cleanedWorktrees ?? []) {
+      const member = this.store.getMember(ref.swarmId, ref.worker);
+      if (!member) {
+        BoardStore.clearKilledWorktree(this.dataDir, ref);
+      } else if (member.killed && member.worktreePath === ref.worktreePath && member.branchName === ref.branchName) {
+        member.worktreePath = member.branchName = null;
+        this.store.upsertMember(ref.swarmId, member, { immediate: true });
+      }
+    }
+    return result;
+  }
+
+  pruneWorktrees(params: PruneOptions = {}): WorktreePruneResult {
     const diskRefs = this.store.readAllReferencedPathsFromDisk();
     const abort = (reason: string): WorktreePruneResult => ({
       removedCount: 0, freedBytes: 0, stillLocked: [], prunedGitWorktrees: false,
@@ -2781,8 +2860,6 @@ export class SwarmOrchestrator extends EventEmitter {
         [...this.store.getLoadErrors(), ...diskRefs.errors].join(' '));
     }
     if (params.swarmId) this.requireSwarm(params.swarmId);
-    const activeWorktreePaths = new Set(diskRefs.paths);
-    const workspaceDirs = new Set(diskRefs.workspaceDirs);
     const worktreeRoots = new Set([join(this.dataDir, 'worktrees')]);
     const swarms: SwarmWithRetiredPaths[] = this.store.listSwarms(undefined, undefined, { compact: true })
       .map(({ id }) => this.requireSwarm(id));
@@ -2805,21 +2882,15 @@ export class SwarmOrchestrator extends EventEmitter {
     } catch (err) {
       return abort('invalid worktree root. ' + (err as Error).message);
     }
-    for (const swarm of swarms) {
-      workspaceDirs.add(swarm.workspaceDir);
-      for (const path of swarm.retiredWorktreePaths ?? []) activeWorktreePaths.add(path);
-      for (const member of Object.values(swarm.members)) {
-        if (member.worktreePath) activeWorktreePaths.add(member.worktreePath);
-      }
+    const { request, release } = this.preparePrune(params, diskRefs, swarms, worktreeRoots);
+    try {
+      return this.finishPrune(pruneWorktrees(request));
+    } finally {
+      release();
     }
-    return pruneWorktrees({
-      dataDir: this.dataDir, worktreeRoots, workspaceDirs: [...workspaceDirs], activeWorktreePaths,
-      protectedPaths: this.collectProtectedPaths(undefined, diskRefs),
-      swarmId: params.swarmId, dryRun: params.dryRun, forceDeleteBranches: params.forceDeleteBranches,
-    });
   }
 
-  async pruneWorktreesAsync(params: { swarmId?: string; forceDeleteBranches?: boolean; dryRun?: boolean } = {}): Promise<WorktreePruneResult> {
+  async pruneWorktreesAsync(params: PruneOptions = {}): Promise<WorktreePruneResult> {
     const abort = (reason: string): WorktreePruneResult => ({
       removedCount: 0, freedBytes: 0, stillLocked: [], prunedGitWorktrees: false,
       ...(params.dryRun ? { dryRun: true, candidates: [] } : {}),
@@ -2836,6 +2907,7 @@ export class SwarmOrchestrator extends EventEmitter {
     const validatedByKey = new Map<string, string>();
     const uncheckedPre = new Set(preRefs.worktreeRoots);
     const lockWorkspaces = new Set<string>(preRefs.workspaceDirs);
+    if (params.workspaceDir) lockWorkspaces.add(params.workspaceDir);
     for (const s of preSwarms) lockWorkspaces.add(s.workspaceDir);
     try {
       for (const owner of [...preSwarms, ...preRefs.worktreeRootOwners]) {
@@ -2878,23 +2950,12 @@ export class SwarmOrchestrator extends EventEmitter {
       if (unchecked.size) {
         return abort('invalid worktree root. Cannot identify the workspace for a persisted worktree root.');
       }
-      const activeWorktreePaths = new Set(diskRefs.paths);
-      const workspaceDirs = new Set(diskRefs.workspaceDirs);
-      for (const swarm of swarms) {
-        workspaceDirs.add(swarm.workspaceDir);
-        for (const path of swarm.retiredWorktreePaths ?? []) activeWorktreePaths.add(path);
-        for (const member of Object.values(swarm.members)) {
-          if (member.worktreePath) activeWorktreePaths.add(member.worktreePath);
-        }
+      const { request, release } = this.preparePrune(params, diskRefs, swarms, worktreeRoots);
+      try {
+        return this.finishPrune(await pruneWorktreesAsync(request, { alreadyLocked: true }));
+      } finally {
+        release();
       }
-      return pruneWorktreesAsync(
-        {
-          dataDir: this.dataDir, worktreeRoots, workspaceDirs: [...workspaceDirs], activeWorktreePaths,
-          protectedPaths: this.collectProtectedPaths(undefined, diskRefs),
-          swarmId: params.swarmId, dryRun: params.dryRun, forceDeleteBranches: params.forceDeleteBranches,
-        },
-        { alreadyLocked: true },
-      );
     });
   }
 
@@ -3310,11 +3371,36 @@ export class SwarmOrchestrator extends EventEmitter {
     return result;
   }
 
-  async cleanupWorktree(params: { swarmId?: string; worker: string; forceDeleteBranch?: boolean }): Promise<{
-    removed: boolean;
-    deferred?: boolean;
-    note: string;
-  }> {
+  async cleanupWorktrees(params: CleanupOptions & { workers: string[] }) {
+    const swarm = this.requireSwarm(params.swarmId);
+    if (!params.workers.length) throw new Error('At least one worker is required.');
+    const results: Array<CleanupResult & { worker: string }> = [];
+    const seen = new Set<string>();
+    for (const worker of params.workers) {
+      const key = worker.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        const res = await this.cleanupWorktree({ swarmId: swarm.id, worker, forceDeleteBranch: params.forceDeleteBranch });
+        results.push({ worker, ...res });
+      } catch (err) {
+        results.push({ worker, removed: false, note: (err as Error).message });
+      }
+    }
+    const removedCount = results.filter(result => result.removed).length;
+    const deferredCount = results.filter(result => result.deferred).length;
+    const failedCount = results.length - removedCount - deferredCount;
+    return { results, removedCount, deferredCount, failedCount,
+      summary: `Removed ${removedCount} worktrees, ${deferredCount} deferred, ${failedCount} failed.` };
+  }
+
+  async cleanupWorktree(params: CleanupOptions & { worker: string }): Promise<CleanupResult>;
+  async cleanupWorktree(params: CleanupOptions & { workers: string[] }): ReturnType<SwarmOrchestrator['cleanupWorktrees']>;
+  async cleanupWorktree(params: CleanupOptions & ({ worker: string } | { workers: string[] })) {
+    if ('workers' in params) {
+      if ('worker' in params) throw new Error('Provide either worker or workers for cleanup.');
+      return this.cleanupWorktrees(params);
+    }
     const swarm = this.requireSwarm(params.swarmId);
     const member = this.requireMember(swarm.id, params.worker);
     const targetPath = member.worktreePath;
@@ -3324,7 +3410,7 @@ export class SwarmOrchestrator extends EventEmitter {
     const assertIdle = () => {
       if (!current()) throw new Error('Worker or worktree changed during cleanup. Cleanup cancelled.');
       if (member.status === 'working' || member.status === 'starting' || member.status === 'needs_approval' ||
-          this.activeVerifiers.has(`${swarm.id}:${member.name}`)) {
+          (!member.killed && member.activeTurnId) || this.activeVerifiers.has(`${swarm.id}:${member.name}`)) {
         throw new Error(`Cannot clean up worktree while worker @${member.name} is ${member.status}; interrupt or kill it first.`);
       }
       if (this.stopping.has(member) || this.removing.has(member)) throw new Error(`Cleanup already in progress for @${member.name}.`);
@@ -3528,10 +3614,10 @@ export class SwarmOrchestrator extends EventEmitter {
     messages = messages.map(({ memberStates, memberStatesIsDelta, ...message }) =>
       states ? { ...message, memberStates: states[message.seq] ?? {} } : message);
 
-    const members = Object.values(meta.members).map((m) => ({
-      ...m,
-      unread: Math.max(0, head - m.lastReadSeq),
-    }));
+    const members = Object.values(meta.members).map((member) => {
+      const { lastAssistantMessage, injectedContractVersions, bridgedPaths, sharePaths, ...visible } = member as WorkerSettings;
+      return { ...visible, unread: Math.max(0, head - member.lastReadSeq) };
+    });
     const edges = this.store.getCachedEdges(meta.id);
 
     return {
@@ -3558,7 +3644,7 @@ export class SwarmOrchestrator extends EventEmitter {
         contracts: this.store.listContracts(meta.id),
         locks: this.locks.list(meta.id),
         proposals: this.store.listProposals(meta.id),
-        artifacts: this.store.listArtifacts(meta.id),
+        artifacts: this.store.listArtifacts(meta.id).map(snapshotArtifact),
         head,
         createdAt: meta.createdAt,
         updatedAt: meta.updatedAt,

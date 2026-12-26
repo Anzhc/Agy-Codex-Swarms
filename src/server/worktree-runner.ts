@@ -4,6 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { workerEnv } from './runtime-adapter.js';
 import {
+  cancelDeferredCleanup,
   cancelMissingDeferredCleanups,
   invalidateWorktreeDiffCache,
   isGitRepoWithHead,
@@ -12,6 +13,7 @@ import {
   mergeWorkerWorktree,
   pruneWorktrees,
   removeTeamIntegrationBranch,
+  removeWorkerWorktreeAsync,
   resetWorktreeToHead,
   syncWorkerWorktree,
   syncWorktreeFromWorker,
@@ -31,6 +33,7 @@ type WorktreeOp =
   | 'mergeBranchIntoTarget'
   | 'mergeManyWorktrees'
   | 'removeTeamIntegrationBranch'
+  | 'removeWorkerWorktreeAsync'
   | 'syncWorkerWorktree'
   | 'syncWorktreeFromWorker'
   | 'resetWorktreeToHead'
@@ -139,6 +142,7 @@ const syncFallback: Record<WorktreeOp, (...args: any[]) => unknown> = {
   mergeBranchIntoTarget,
   mergeManyWorktrees,
   removeTeamIntegrationBranch,
+  removeWorkerWorktreeAsync,
   syncWorkerWorktree,
   syncWorktreeFromWorker,
   resetWorktreeToHead,
@@ -318,6 +322,23 @@ export function resetWorktreeToHeadAsync(
   });
 }
 
+export async function removeWorkerCheckoutAsync(
+  ...args: Parameters<typeof removeWorkerWorktreeAsync>
+): ReturnType<typeof removeWorkerWorktreeAsync> {
+  const [repo, path, branch, force, options] = args;
+  // Serialize with spawns and prune here, including in the in-process fallback.
+  return withRepoWriteLock(repo, async () => {
+    const result = await dispatchToWorker<Awaited<ReturnType<typeof removeWorkerWorktreeAsync>>>(
+      'removeWorkerWorktreeAsync', [repo, path, branch, force, options, true],
+    );
+    if (result.removed && path) {
+      cancelDeferredCleanup(path);
+      invalidateWorktreeDiffCache(path);
+    }
+    return result;
+  });
+}
+
 export async function pruneWorktreesAsync(
   params: Parameters<typeof pruneWorktrees>[0],
   opts?: { alreadyLocked?: boolean },
@@ -338,5 +359,5 @@ export async function pruneWorktreesAsync(
     return res;
   };
   if (opts?.alreadyLocked) return execute();
-  return withRepoWriteLocks(params.workspaceDirs, execute);
+  return withRepoWriteLocks(params.workspaceDir ? [...params.workspaceDirs, params.workspaceDir] : params.workspaceDirs, execute);
 }

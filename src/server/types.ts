@@ -102,6 +102,9 @@ export interface SwarmArtifact {
   group: string | null;
   title: string;
   summary?: string;
+  /** Present on snapshot previews when the full summary was shortened. */
+  summaryTruncated?: boolean;
+  summaryBytes?: number;
   kind: ArtifactKind;
   tag?: string;
   version: number;
@@ -551,7 +554,8 @@ export interface SwarmMember {
   lastPostTime: string | null;
   activity: string | null;
   activityKind: string | null;
-  lastAssistantMessage: string | null;
+  /** Available on worker detail, omitted from snapshot members. */
+  lastAssistantMessage?: string | null;
   tokenUsage: TokenUsageSummary | null;
   error: string | null;
   errorKind?: 'quota' | 'error' | null;
@@ -708,7 +712,7 @@ export interface SwarmSnapshot {
     updatedAt: string;
     groups: SwarmGroup[];
     members: Array<
-      SwarmMember & {
+      Omit<SwarmMember, 'lastAssistantMessage' | 'injectedContractVersions' | 'bridgedPaths' | 'sharePaths'> & {
         unread: number;
       }
     >;

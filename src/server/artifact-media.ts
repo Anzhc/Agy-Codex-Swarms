@@ -6,9 +6,14 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 export const THUMB_MIN_BYTES = 160 * 1024;
 export const THUMB_MAX_WIDTH = 480;
-export const VIDEO_OPEN_RANGE_MAX_BYTES = 1024 * 1024; // 1 MiB per open-ended video probe/chunk
-export const MAX_VIDEO_RANGE_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB hard ceiling per video byte-range response
-export const MAX_UNRANGED_VIDEO_BYTES = 4 * 1024 * 1024; // Reject un-ranged full-file GETs above 4 MiB to protect gateway sockets
+export const ARTIFACT_OPEN_RANGE_MAX_BYTES = 1024 * 1024;
+export const MAX_ARTIFACT_RANGE_CHUNK_BYTES = 2 * 1024 * 1024;
+export const MAX_UNRANGED_ARTIFACT_BYTES = 4 * 1024 * 1024;
+export const VIDEO_OPEN_RANGE_MAX_BYTES = ARTIFACT_OPEN_RANGE_MAX_BYTES;
+export const MAX_VIDEO_RANGE_CHUNK_BYTES = MAX_ARTIFACT_RANGE_CHUNK_BYTES;
+export const MAX_UNRANGED_VIDEO_BYTES = MAX_UNRANGED_ARTIFACT_BYTES;
+export const DEFAULT_TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
+export const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
 
 const THUMB_CONCURRENCY = 2;
 let activeThumbJobs = 0;
@@ -106,6 +111,47 @@ export async function readFileSliceAsync(filePath: string, start: number, end: n
   } finally {
     await fh.close();
   }
+}
+
+const TEXT_DOC_EXT_RE = /\.(?:md|markdown|mdx|txt|json|jsonl|jsonc|yaml|yml|toml|csv|tsv|log|ts|tsx|js|jsx|mjs|cjs|py|rs|go|java|c|cpp|h|hpp|cs|wgsl|glsl|hlsl|html|css|scss|xml|sql|sh|bash|ps1|ini|cfg|env)$/i;
+const BINARY_EXT_RE = /\.(?:zip|gz|tar|bz2|xz|7z|rar|bin|exe|dll|pdf|png|jpe?g|webp|gif|svg|mp4|webm|mov|mp3|wav)$/i;
+
+export function isTextPreviewableArtifact(artifact: {
+  kind?: string; mimeType?: string | null; sourcePath?: string | null; storedFilename?: string | null;
+}): boolean {
+  const { kind } = artifact;
+  const mime = artifact.mimeType || '';
+  const name = artifact.sourcePath || artifact.storedFilename || '';
+  if (kind === 'image' || kind === 'video' || /^(?:image|video|audio)\//i.test(mime) ||
+      /^application\/(?:zip|x-zip-compressed|pdf|gzip)\b/i.test(mime) || BINARY_EXT_RE.test(name)) return false;
+  return kind === 'report' || kind === 'markdown' || /^text\//i.test(mime) ||
+    /json|xml|yaml|javascript|typescript/i.test(mime) || TEXT_DOC_EXT_RE.test(name);
+}
+
+export function textPreviewLimit(value: string | null): number {
+  const bytes = value ? Number(value) : NaN;
+  return Number.isFinite(bytes) ? Math.max(1024, Math.min(Math.floor(bytes), MAX_TEXT_PREVIEW_BYTES))
+    : DEFAULT_TEXT_PREVIEW_MAX_BYTES;
+}
+
+export function summaryPreview(summary: string, maxBytes: number) {
+  const sizeBytes = Buffer.byteLength(summary, 'utf8');
+  if (sizeBytes <= maxBytes) return { sizeBytes, text: summary, returnedBytes: sizeBytes, truncated: false };
+  // Buffer.write stops at a complete code point and never allocates the whole encoded summary.
+  const bytes = Buffer.allocUnsafe(maxBytes);
+  const returnedBytes = bytes.write(summary, 'utf8');
+  return { sizeBytes, text: bytes.toString('utf8', 0, returnedBytes), returnedBytes, truncated: true };
+}
+
+export async function readTextPreviewSliceAsync(
+  filePath: string, totalSize: number, maxBytes: number,
+): Promise<{ text: string; returnedBytes: number; truncated: boolean }> {
+  const sliceLen = Math.min(totalSize, maxBytes);
+  const bytes = await readFileSliceAsync(filePath, 0, sliceLen - 1);
+  // Streaming decode holds back an incomplete final UTF-8 character. Keep any BOM in the byte count.
+  const truncated = totalSize > bytes.length;
+  const text = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes, { stream: truncated });
+  return { text, returnedBytes: Buffer.byteLength(text, 'utf8'), truncated };
 }
 
 export function buildArtifactCacheHeaders(params: {
