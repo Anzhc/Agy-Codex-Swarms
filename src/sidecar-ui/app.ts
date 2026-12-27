@@ -3630,29 +3630,33 @@ function renderGraphDetail(
     }
     selectionKey = `${swarm.id}:lock:${lk.name}`;
     scrollChatToBottomOnOpen = false;
+    const activeHolders = lockHolderList(lk);
+    const holderNames = activeHolders.map((h) => h.holder);
+    const slotTag = lockSlotTag(lk);
     const lockMsgs = slicedMsgs
       .filter(
         (msg) =>
-          msg.agent === lk.holder ||
+          holderNames.includes(msg.agent) ||
           lk.waiters.includes(msg.agent) ||
           msg.text.includes(lk.name),
       )
       .slice(-8);
 
+    const waiterEntries = lk.waiterDetails ?? lk.waiters.map((w) => ({ holder: w, concurrency: 1 }));
     topHtml = `
       <div class="ng-detail-head">
         <div class="ng-detail-title">
-          <span class="pill pill-warn">🔒 ${esc(lk.name)}</span>
-          <span class="text-sm">held by <strong>@${esc(lk.holder)}</strong></span>
+          <span class="pill pill-warn">🔒 ${esc(lk.name)}${slotTag ? ` · ${esc(slotTag)}` : ''}</span>
+          <span class="text-sm">held by ${activeHolders.map((h) => `<strong>@${esc(h.holder)}</strong>${h.concurrency > 1 ? `<span class="muted"> (≤${h.concurrency})</span>` : ''}`).join(', ')}</span>
         </div>
         <button type="button" class="icon-btn ng-detail-close" data-graph-clear="1" aria-label="Close detail">×</button>
       </div>
       <div class="ng-detail-chips text-sm">
-        <span class="muted">Waiting (${lk.waiters.length})</span>
-        ${lk.waiters.length ? lk.waiters.map((w) => `<button type="button" class="chip" data-graph-select-node="${esc(w)}">⏳ @${esc(w)}</button>`).join('') : '<span class="muted">none</span>'}
+        <span class="muted">Waiting (${waiterEntries.length})</span>
+        ${waiterEntries.length ? waiterEntries.map((w) => `<button type="button" class="chip" data-graph-select-node="${esc(w.holder)}">⏳ @${esc(w.holder)}${w.concurrency > 1 ? ` (≤${w.concurrency})` : ' (solo)'}</button>`).join('') : '<span class="muted">none</span>'}
       </div>
       <div class="ng-detail-actions">
-        <button type="button" class="btn btn-sm" data-graph-select-node="${esc(lk.holder)}">Focus @${esc(lk.holder)}</button>
+        ${holderNames.map((h) => `<button type="button" class="btn btn-sm" data-graph-select-node="${esc(h)}">Focus @${esc(h)}</button>`).join('')}
         ${actionButton('unlock', lk.name, 'Force unlock', 'btn-danger')}
       </div>
     `;
@@ -3900,7 +3904,9 @@ function renderGraph(): void {
   const locksHeldBy = new Map<string, string[]>();
   const locksWaitBy = new Map<string, string[]>();
   for (const lk of liveLocks) {
-    locksHeldBy.set(lk.holder, [...(locksHeldBy.get(lk.holder) ?? []), lk.name]);
+    for (const h of lockHolderList(lk)) {
+      locksHeldBy.set(h.holder, [...(locksHeldBy.get(h.holder) ?? []), lk.name]);
+    }
     for (const w of lk.waiters) {
       locksWaitBy.set(w, [...(locksWaitBy.get(w) ?? []), lk.name]);
     }
@@ -3921,7 +3927,10 @@ function renderGraph(): void {
     const sigHtml = [
       ...liveLocks.map((lk) => {
         const active = state.graphSelectedLock === lk.name;
-        return `<button type="button" class="ng-btn${active ? ' is-warn' : ''}" data-graph-lock="${esc(lk.name)}" title="Held by @${esc(lk.holder)} · ${lk.waiters.length} waiting">🔒 ${esc(lk.name)}${lk.waiters.length ? ` (+${lk.waiters.length})` : ''}</button>`;
+        const holders = lockHolderList(lk);
+        const slotTag = lockSlotTag(lk);
+        const ownersLabel = holders.map((h) => '@' + h.holder).join(', ');
+        return `<button type="button" class="ng-btn${active ? ' is-warn' : ''}" data-graph-lock="${esc(lk.name)}" title="Held by ${esc(ownersLabel)}${slotTag ? ` (${slotTag})` : ''} · ${lk.waiters.length} waiting">🔒 ${esc(lk.name)}${slotTag ? ` ${esc(slotTag)}` : ''}${lk.waiters.length ? ` (+${lk.waiters.length})` : ''}</button>`;
       }),
       pendingProposals.length > 0
         ? `<button type="button" class="ng-btn${state.graphPreviewSplit ? ' is-on' : ''}" data-graph-toggle-split="1" title="Preview proposed workers">⑂ ${pendingProposals.length} split${pendingProposals.length > 1 ? 's' : ''}</button>`
@@ -4563,6 +4572,18 @@ function actionButton(action: string, key: string, label: string, style = ''): s
 let lastLocksSig = '';
 let lastContractsBarSig = '';
 
+function lockHolderList(lock: ResourceLockInfo): Array<{ holder: string; concurrency: number }> {
+  return lock.holders?.length
+    ? lock.holders.map((h) => ({ holder: h.holder, concurrency: h.concurrency }))
+    : [{ holder: lock.holder, concurrency: lock.effectiveConcurrency ?? 1 }];
+}
+
+function lockSlotTag(lock: ResourceLockInfo): string {
+  const holders = lockHolderList(lock);
+  const eff = lock.effectiveConcurrency ?? 1;
+  return eff > 1 || holders.length > 1 ? `${holders.length}/${eff}` : '';
+}
+
 function renderLocks(locks: ResourceLockInfo[], hasSwarm: boolean): void {
   const strip = $('locks-strip');
   strip.classList.toggle('hidden', !hasSwarm);
@@ -4570,7 +4591,15 @@ function renderLocks(locks: ResourceLockInfo[], hasSwarm: boolean): void {
     lastLocksSig = '';
     return;
   }
-  const sig = JSON.stringify(locks.map((l) => [l.name, l.holder, l.waiters.join(','), l.expiresAt]));
+  const sig = JSON.stringify(
+    locks.map((l) => [
+      l.name,
+      l.effectiveConcurrency ?? 1,
+      lockHolderList(l).map((h) => `${h.holder}:${h.concurrency}`).join(','),
+      (l.waiterDetails ?? l.waiters.map((w) => ({ holder: w, concurrency: 1 }))).map((w) => `${w.holder}:${w.concurrency}`).join(','),
+      l.expiresAt,
+    ]),
+  );
   if (lastLocksSig === sig && strip.innerHTML !== '') return;
   lastLocksSig = sig;
   const labelHtml = `<span class="locks-strip-label${locks.length ? ' is-busy' : ''}">🔒 Locks${locks.length ? ` (${locks.length})` : ''}</span>`;
@@ -4582,13 +4611,26 @@ function renderLocks(locks: ResourceLockInfo[], hasSwarm: boolean): void {
     labelHtml +
     locks
       .map((lock) => {
-        const waitersTitle = lock.waiters.length
-          ? `Waiting (${lock.waiters.length}) · ${lock.waiters.map((w) => '@' + w).join(', ')}`
+        const holders = lockHolderList(lock);
+        const slotTag = lockSlotTag(lock);
+        const holdersTitle = holders
+          .map((h) => `@${h.holder}${h.concurrency > 1 ? ` (≤${h.concurrency})` : ''}`)
+          .join(', ');
+        const waiterEntries = lock.waiterDetails ?? lock.waiters.map((w) => ({ holder: w, concurrency: 1 }));
+        const waitersTitle = waiterEntries.length
+          ? `Waiting (${waiterEntries.length}) · ${waiterEntries.map((w) => `@${w.holder}${w.concurrency > 1 ? ` (≤${w.concurrency})` : ' (solo)'}`).join(', ')}`
           : 'No one waiting';
         const expiresTitle = lock.expiresAt ? ` · Expires ${fmtTime(lock.expiresAt)}` : '';
-        return `<span class="lock-chip" title="${esc(`${lock.name} held by @${lock.holder} · ${waitersTitle}${expiresTitle}`)}">
+        const ownersHtml = holders
+          .map(
+            (h) =>
+              `<button type="button" class="lock-chip-owner" data-inspect-worker="${esc(h.holder)}" title="Inspect @${esc(h.holder)}">@${esc(h.holder)}</button>`,
+          )
+          .join('<span class="lock-chip-sep">,</span>');
+        return `<span class="lock-chip" title="${esc(`${lock.name}${slotTag ? ` (${slotTag})` : ''} held by ${holdersTitle} · ${waitersTitle}${expiresTitle}`)}">
           <span class="lock-chip-name">${esc(lock.name)}</span>
-          <button type="button" class="lock-chip-owner" data-inspect-worker="${esc(lock.holder)}" title="Inspect @${esc(lock.holder)}">@${esc(lock.holder)}</button>
+          ${slotTag ? `<span class="lock-chip-slots">${esc(slotTag)}</span>` : ''}
+          ${ownersHtml}
           ${lock.waiters.length ? `<span class="lock-chip-waiters">+${lock.waiters.length}</span>` : ''}
           <button type="button" class="icon-btn" title="Force unlock ${esc(lock.name)}" aria-label="Force unlock ${esc(lock.name)}" data-report-action="unlock" data-key="${esc(lock.name)}">×</button>
         </span>`;

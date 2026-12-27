@@ -54,13 +54,32 @@ export interface PinnedContract {
   updatedAt: string;
 }
 
+export interface ResourceLockHolder {
+  holder: string;
+  concurrency: number;
+  acquiredAt: string;
+  expiresAt: string;
+  releaseOnTurnEnd: boolean;
+}
+
+export interface ResourceLockWaiter {
+  holder: string;
+  concurrency: number;
+}
+
 export interface ResourceLockInfo {
   name: string;
+  /** Primary (earliest) active holder. */
   holder: string;
+  /** All active holders currently sharing this lock. */
+  holders: ResourceLockHolder[];
+  /** Effective concurrency ceiling across current active holders (minimum allowance). */
+  effectiveConcurrency: number;
   acquiredAt: string;
   expiresAt: string;
   releaseOnTurnEnd: boolean;
   waiters: string[];
+  waiterDetails?: ResourceLockWaiter[];
 }
 
 export interface SplitProposalSlice {

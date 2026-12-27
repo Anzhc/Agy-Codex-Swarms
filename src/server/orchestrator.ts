@@ -329,6 +329,9 @@ const attachments = z.array(z.strictObject({
 const lockTool = z.object({
   action: z.enum(['acquire', 'release', 'list']).optional(), name: textField.optional(),
   ttl_seconds: z.number().optional(), wait_seconds: z.number().optional(), release_on_turn_end: z.boolean().optional(),
+  concurrency: z.number().int().min(1).max(64).optional().describe(
+    'Max concurrent jobs allowed on this lock while you hold it (default 1 = exclusive/standalone). Set >=2 for non-benchmark jobs that can share the resource; other workers allowing at least the active count can run alongside you, and compatible jobs may bypass a queued solo waiter.',
+  ),
 });
 const submitTool = z.object({
   title: textField, summary: z.string().optional(), path: textField.optional(), tag: textField.optional(),
@@ -401,7 +404,7 @@ function tool(name: string, description: string, schema: z.ZodObject): DynamicTo
 
 function buildToolsForMember(member: SwarmMember, hierarchical: boolean): DynamicToolDefinition[] {
   const common = [
-    tool('swarm_lock', 'Acquire (default), release or list named locks. Set wait_seconds up to 270s to block in FIFO order until released, with no polling. Leases default to 180s and release on turn end.', lockTool),
+    tool('swarm_lock', 'Acquire (default), release or list named locks. Set concurrency (default 1 = exclusive; >=2 allows sharing up to the lowest active concurrency, letting compatible jobs bypass queued solo waiters). Set wait_seconds up to 270s to block in FIFO order until a compatible slot opens, with no polling. Leases default to 180s and release on turn end.', lockTool),
     tool('swarm_read_contracts', 'Read all pinned contracts or selected IDs.', contractTool),
     tool('swarm_submit_artifact', 'Submit a progress report or a local file. Reuse a tag for a new version.', submitTool),
     tool('swarm_list_artifacts', 'List progress reports, newest first.', listTool),
@@ -1704,8 +1707,8 @@ export class SwarmOrchestrator extends EventEmitter {
     return this.locks.list(this.requireSwarm(swarmId).id);
   }
 
-  unlockResource(params: { swarmId?: string; name: string }) {
-    return this.locks.forceUnlock(this.requireSwarm(params.swarmId).id, params.name);
+  unlockResource(params: { swarmId?: string; name: string; holder?: string }) {
+    return this.locks.forceUnlock(this.requireSwarm(params.swarmId).id, params.name, params.holder);
   }
 
   listContracts(swarmId?: string) {
@@ -4194,7 +4197,8 @@ export class SwarmOrchestrator extends EventEmitter {
       const name = textField.parse(opts.name);
       if (opts.action === 'release') return this.locks.release(swarmId, name, workerName);
       return { ...await this.locks.acquire({ swarmId, name, holder: workerName,
-        ttlSeconds: opts.ttl_seconds, waitSeconds: opts.wait_seconds, releaseOnTurnEnd: opts.release_on_turn_end }) };
+        ttlSeconds: opts.ttl_seconds, waitSeconds: opts.wait_seconds, releaseOnTurnEnd: opts.release_on_turn_end,
+        concurrency: opts.concurrency }) };
     }
     if (toolName === 'swarm_read_contracts') {
       const { ids } = contractTool.parse(args);

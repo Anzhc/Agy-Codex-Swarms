@@ -89,7 +89,7 @@ Keep dozens of parallel agents aligned without drowning their context windows in
 
 - **Smart wakeups & non-interrupting delivery:** Target `@worker`, `@#<team>`, shard prefixes, or `@all` with bundled unread catch-up digests, `deliver: "after_turn"` queuing so long builds aren't interrupted mid-flight, and `pause` / `resume` controls.
 - **Pinned Contracts:** Pin shared specs (uniform structs, coordinate origins, API schemas, release budgets) as versioned contracts. Contracts condense into clean single-line headers that open a wide **Markdown Document Reader** (`Rendered | Raw`) and automatically propagate updated versions into existing workers on their next wakeup.
-- **Hardware-Aware Resource Locks (`swarm_lock`):** Serialize scarce local hardware — GPU benchmarks (`rtx-gpu`), dev servers (`dev-server`), or build ports — with a board-level FIFO mutex supporting blocking `wait_seconds`, TTL leases, and automatic release on turn end. Active locks and queued waiters live in a dedicated status bar above the tabs.
+- **Hardware-Aware Resource Locks (`swarm_lock`):** Coordinate scarce local hardware — GPU benchmarks (`rtx-gpu`), dev servers (`dev-server`), or build ports — with a board-level lock manager supporting per-request `concurrency` limits (`1` for exclusive/standalone benchmarks, `2+` for shareable jobs where compatible workers run concurrently and can bypass a queued solo waiter while capacity allows), blocking `wait_seconds`, TTL leases, and automatic release on turn end. Active locks, slot usage, and queued waiters live in a dedicated status bar above the tabs.
 
 ---
 

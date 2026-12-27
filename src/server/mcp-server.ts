@@ -802,7 +802,11 @@ async function sharedControl(orchestrator: SwarmOrchestrator, args: {
     return okJson(`Bypassed completion gate for @${worker}.`, orchestrator.bypassGate({ swarmId, worker, reason }));
   }
   if (action === 'unlock') {
-    const result = orchestrator.unlockResource({ swarmId, name: required(args.lock_name, 'lock_name', action) });
+    const result = orchestrator.unlockResource({
+      swarmId,
+      name: required(args.lock_name, 'lock_name', action),
+      holder: args.worker,
+    });
     return okJson(result.note, result);
   }
   if (action === 'approve_split' || action === 'reject_split') {
@@ -1840,7 +1844,18 @@ export function createAgyCodexSwarmsMcpServer(opts: {
 
         if (action === 'list_locks') {
           const locks = orchestrator.listLocks(swarmId);
-          return okJson(locks.map(l => `${l.name}: @${l.holder} until ${l.expiresAt}`).join('\n') || 'No active locks.', { locks });
+          return okJson(locks.map(l => {
+            const holders = l.holders?.length
+              ? l.holders.map(h => (h.concurrency > 1 ? `@${h.holder} (c=${h.concurrency})` : `@${h.holder}`)).join(', ')
+              : `@${l.holder}`;
+            const slots = l.effectiveConcurrency > 1 || (l.holders?.length ?? 0) > 1
+              ? ` (${l.holders?.length ?? 1}/${l.effectiveConcurrency})`
+              : '';
+            const waiting = l.waiters.length
+              ? ` [waiting: ${(l.waiterDetails ?? l.waiters.map(w => ({ holder: w, concurrency: 1 }))).map(w => (w.concurrency > 1 ? `@${w.holder} (c=${w.concurrency})` : `@${w.holder}`)).join(', ')}]`
+              : '';
+            return `${l.name}${slots}: ${holders}${waiting} until ${l.expiresAt}`;
+          }).join('\n') || 'No active locks.', { locks });
         }
         if (action === 'list_contracts') {
           const contracts = orchestrator.listContracts(swarmId);

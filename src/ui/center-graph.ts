@@ -837,7 +837,8 @@ export function buildDrawerSwarmNeuralInput(opts: {
   const locksHeldBy = new Map<string, string[]>();
   const locksWaitBy = new Map<string, string[]>();
   for (const lk of liveLocks) {
-    locksHeldBy.set(lk.holder, [...(locksHeldBy.get(lk.holder) ?? []), lk.name]);
+    const holders = lk.holders?.length ? lk.holders.map((h) => h.holder) : [lk.holder];
+    for (const h of holders) locksHeldBy.set(h, [...(locksHeldBy.get(h) ?? []), lk.name]);
     for (const w of lk.waiters) locksWaitBy.set(w, [...(locksWaitBy.get(w) ?? []), lk.name]);
   }
 

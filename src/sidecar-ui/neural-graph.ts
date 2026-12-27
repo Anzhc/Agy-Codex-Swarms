@@ -3529,7 +3529,8 @@ export class NeuralForceGraph {
     } else if (data.isLive && data.selectedLockName) {
       const lock = data.locks.find((l) => l.name === data.selectedLockName);
       if (lock) {
-        spotlight.add(lock.holder);
+        const holders = lock.holders?.length ? lock.holders.map((h) => h.holder) : [lock.holder];
+        for (const h of holders) spotlight.add(h);
         for (const w of lock.waiters) spotlight.add(w);
       }
     }
@@ -4127,41 +4128,53 @@ export class NeuralForceGraph {
     // Layer 4: Live Lock Contention Amber Arcs
     // ------------------------------------------------------------------------
     if (data.isLive && data.locks.length > 0) {
+      const lockHolders = (l: ResourceLockInfo) =>
+        l.holders?.length ? l.holders.map((h) => h.holder) : [l.holder];
       const locksToDraw = data.selectedLockName
         ? data.locks.filter((l) => l.name === data.selectedLockName)
         : focusNodeId
-          ? data.locks.filter((l) => l.holder === focusNodeId || l.waiters.includes(focusNodeId))
+          ? data.locks.filter((l) => lockHolders(l).includes(focusNodeId) || l.waiters.includes(focusNodeId))
           : [];
 
       for (const lk of locksToDraw) {
-        const hb = this.activeBodyById.get(lk.holder);
-        if (!hb) continue;
+        const holderBodies = lockHolders(lk)
+          .map((hid) => this.activeBodyById.get(hid))
+          .filter((b): b is NeuralBody => Boolean(b));
+        if (holderBodies.length === 0) continue;
+        const slotSuffix =
+          (lk.effectiveConcurrency ?? 1) > 1 || holderBodies.length > 1
+            ? ` ${holderBodies.length}/${lk.effectiveConcurrency ?? holderBodies.length}`
+            : '';
         for (const wid of lk.waiters) {
           const wb = this.activeBodyById.get(wid);
           if (!wb) continue;
-          ctx.save();
-          ctx.strokeStyle = C.warn;
-          ctx.lineWidth = 2.2;
-          ctx.setLineDash([6, 4]);
-          ctx.lineDashOffset = this.reducedMotion ? 0 : -this.tAnim * 24;
-          ctx.globalAlpha = 0.92;
-          ctx.beginPath();
-          ctx.moveTo(wb.x, wb.y);
-          ctx.lineTo(hb.x, hb.y);
-          ctx.stroke();
-          ctx.setLineDash([]);
+          holderBodies.forEach((hb, idx) => {
+            ctx.save();
+            ctx.strokeStyle = C.warn;
+            ctx.lineWidth = idx === 0 ? 2.2 : 1.5;
+            ctx.setLineDash([6, 4]);
+            ctx.lineDashOffset = this.reducedMotion ? 0 : -this.tAnim * 24;
+            ctx.globalAlpha = idx === 0 ? 0.92 : 0.6;
+            ctx.beginPath();
+            ctx.moveTo(wb.x, wb.y);
+            ctx.lineTo(hb.x, hb.y);
+            ctx.stroke();
+            ctx.setLineDash([]);
 
-          const mx = (wb.x + hb.x) / 2;
-          const my = (wb.y + hb.y) / 2 - 10;
-          ctx.font = `600 12.5px ${C.mono}`;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.lineWidth = 3.5;
-          ctx.strokeStyle = C.bg;
-          ctx.strokeText(`🔒 ${lk.name}`, mx, my);
-          ctx.fillStyle = C.warn;
-          ctx.fillText(`🔒 ${lk.name}`, mx, my);
-          ctx.restore();
+            if (idx === 0) {
+              const mx = (wb.x + hb.x) / 2;
+              const my = (wb.y + hb.y) / 2 - 10;
+              ctx.font = `600 12.5px ${C.mono}`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.lineWidth = 3.5;
+              ctx.strokeStyle = C.bg;
+              ctx.strokeText(`🔒 ${lk.name}${slotSuffix}`, mx, my);
+              ctx.fillStyle = C.warn;
+              ctx.fillText(`🔒 ${lk.name}${slotSuffix}`, mx, my);
+            }
+            ctx.restore();
+          });
         }
       }
     }

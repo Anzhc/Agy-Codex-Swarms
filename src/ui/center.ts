@@ -3056,12 +3056,28 @@ function renderDrawer(loading = false): void {
       : locksLabel +
         activeLocks
           .map((lock) => {
-            const waitersTitle = lock.waiters.length
-              ? `Waiting (${lock.waiters.length}) · ${lock.waiters.map((w) => '@' + w).join(', ')}`
+            const holders = lock.holders?.length
+              ? lock.holders.map((h) => ({ holder: h.holder, concurrency: h.concurrency }))
+              : [{ holder: lock.holder, concurrency: lock.effectiveConcurrency ?? 1 }];
+            const eff = lock.effectiveConcurrency ?? 1;
+            const slotTag = eff > 1 || holders.length > 1 ? `${holders.length}/${eff}` : '';
+            const holdersTitle = holders
+              .map((h) => `@${h.holder}${h.concurrency > 1 ? ` (≤${h.concurrency})` : ''}`)
+              .join(', ');
+            const waiterEntries = lock.waiterDetails ?? lock.waiters.map((w) => ({ holder: w, concurrency: 1 }));
+            const waitersTitle = waiterEntries.length
+              ? `Waiting (${waiterEntries.length}) · ${waiterEntries.map((w) => `@${w.holder}${w.concurrency > 1 ? ` (≤${w.concurrency})` : ' (solo)'}`).join(', ')}`
               : 'No one waiting';
-            return `<span class="lock-chip" title="${esc(`${lock.name} held by @${lock.holder} · ${waitersTitle}`)}">
+            const ownersHtml = holders
+              .map(
+                (h) =>
+                  `<button type="button" class="lock-chip-owner" data-peek-worker="${esc(h.holder)}" title="Inspect @${esc(h.holder)}">@${esc(h.holder)}</button>`,
+              )
+              .join('<span class="lock-chip-sep">,</span>');
+            return `<span class="lock-chip" title="${esc(`${lock.name}${slotTag ? ` (${slotTag})` : ''} held by ${holdersTitle} · ${waitersTitle}`)}">
               <span class="lock-chip-name">${esc(lock.name)}</span>
-              <button type="button" class="lock-chip-owner" data-peek-worker="${esc(lock.holder)}" title="Inspect @${esc(lock.holder)}">@${esc(lock.holder)}</button>
+              ${slotTag ? `<span class="lock-chip-slots">${esc(slotTag)}</span>` : ''}
+              ${ownersHtml}
               ${lock.waiters.length ? `<span class="lock-chip-waiters">+${lock.waiters.length}</span>` : ''}
               <button type="button" class="icon-btn" title="Force unlock ${esc(lock.name)}" aria-label="Force unlock ${esc(lock.name)}" data-unlock-name="${esc(lock.name)}" data-swarm-id="${esc(swarm.id)}">×</button>
             </span>`;
