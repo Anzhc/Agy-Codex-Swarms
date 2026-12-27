@@ -21,7 +21,7 @@ import {
   type WorkerRuntimeAdapter,
 } from './runtime-adapter.js';
 import {
-  CodexAppServerClient,
+  CodexAppServerPool,
   CodexRuntimeAdapter,
   type DynamicToolDefinition,
   type JsonRpcNotification,
@@ -597,7 +597,7 @@ const ROOT_CHANNELS = ['main', 'leads', 'overseer'];
 
 export class SwarmOrchestrator extends EventEmitter {
   readonly store: BoardStore;
-  readonly codex: CodexAppServerClient;
+  readonly codex: CodexAppServerPool;
   readonly quota: QuotaTracker;
   readonly usageAnalytics: UsageAnalyticsStore;
   readonly locks = new ResourceLockManager(() => this.store.bumpRevision());
@@ -635,7 +635,7 @@ export class SwarmOrchestrator extends EventEmitter {
   constructor(opts: { dataDir: string; defaultWorkspaceDir?: string }) {
     super();
     this.store = new BoardStore(opts.dataDir);
-    this.codex = new CodexAppServerClient();
+    this.codex = new CodexAppServerPool();
     this.codexAdapter = new CodexRuntimeAdapter(this.codex);
     this.gemini.on('notification', (n: JsonRpcNotification) => this.handleNotification(n));
     this.quota = new QuotaTracker(opts.dataDir);
@@ -652,12 +652,15 @@ export class SwarmOrchestrator extends EventEmitter {
     this.codex.on('serverRequest', (req: JsonRpcServerRequest) => {
       void this.handleServerRequest(req);
     });
-    const onExit = (runtime: WorkerRuntime) => {
+    const onExit = (runtime: WorkerRuntime, event?: { swarmId?: string; threadIds?: string[] }) => {
+      const scopedThreads = Array.isArray(event?.threadIds) ? new Set(event.threadIds) : null;
       for (const s of this.store.listSwarms()) {
+        if (event?.swarmId && s.id !== event.swarmId) continue;
         const meta = this.store.getSwarm(s.id);
         if (!meta) continue;
         for (const member of Object.values(meta.members)) {
           if ((member.runtime ?? 'codex') !== runtime) continue;
+          if (scopedThreads && (!member.threadId || !scopedThreads.has(member.threadId))) continue;
           this.locks.releaseAllForHolder(s.id, member.name);
           if (member.threadId) this.handoffs.get(member.threadId)?.();
           if (!member.killed && (member.status === 'working' || member.status === 'starting' || member.status === 'needs_approval')) {
@@ -670,10 +673,18 @@ export class SwarmOrchestrator extends EventEmitter {
           }
         }
       }
-      if (runtime === 'codex') this.pendingApprovals.clear();
-      this.notifyWaiters('worker_errored');
+      if (runtime === 'codex') {
+        if (scopedThreads) {
+          for (const [id, appr] of this.pendingApprovals.entries()) {
+            if (scopedThreads.has(appr.threadId)) this.pendingApprovals.delete(id);
+          }
+        } else {
+          this.pendingApprovals.clear();
+        }
+      }
+      this.notifyWaiters('worker_errored', event?.swarmId);
     };
-    this.codex.on('exit', () => onExit('codex'));
+    this.codex.on('exit', (event?: { swarmId?: string; threadIds?: string[] }) => onExit('codex', event));
     this.gemini.on('exit', () => onExit('gemini'));
 
     this.rebuildThreadIndex();
@@ -1491,7 +1502,7 @@ export class SwarmOrchestrator extends EventEmitter {
         posts: 0,
         lastPostSeq: 0,
         lastPostTime: null,
-        activity: `Starting ${runtime} thread...`,
+        activity: workspaceMode === 'worktree' ? 'Creating git worktree...' : `Starting ${runtime} thread...`,
         activityKind: 'system',
         lastAssistantMessage: null,
         tokenUsage: null,
@@ -1542,12 +1553,15 @@ export class SwarmOrchestrator extends EventEmitter {
             void wt;
             if (replacedDuringCreate) throw new Error(`@${member.name} was replaced during startup.`);
             if (member.killed || this.stopping.has(member)) throw new Error(`@${member.name} was killed during startup.`);
+            member.activity = `Starting ${runtime} thread...`;
+            this.store.upsertMember(swarm.id, member);
           }
 
           const devInstructions = buildDeveloperInstructions(swarm, member);
           let threadId: string;
           if (forkSourceThreadId && adapter.forkThread) {
             const forked = await adapter.forkThread({
+              swarmId: swarm.id,
               threadId: forkSourceThreadId,
               cwd: member.cwd,
               model,
@@ -1561,6 +1575,7 @@ export class SwarmOrchestrator extends EventEmitter {
             this.forkSeedTokenThreads.add(threadId);
           } else {
             const started = await adapter.startThread({
+              swarmId: swarm.id,
               model,
               cwd: member.cwd,
               sandbox,
@@ -1613,6 +1628,8 @@ export class SwarmOrchestrator extends EventEmitter {
             this.store.upsertMember(swarm.id, member, { immediate: true });
             this.notifyWaiters('worker_completed', swarm.id, member.name);
           } else {
+            member.activity = 'Starting initial turn...';
+            this.store.upsertMember(swarm.id, member);
             await this.startWorkerTurn(swarm.id, member, assignment);
           }
           return { member, briefMsg };
@@ -2317,6 +2334,7 @@ export class SwarmOrchestrator extends EventEmitter {
       if (!stillCurrent()) throw new Error('Handoff cancelled.');
       const successor: WorkerSettings = { ...member, injectedContractVersions: {}, seenContracts: undefined };
       const { threadId } = await adapter.startThread({
+        swarmId: swarm.id,
         cwd: member.cwd, model: member.model, sandbox: member.sandbox, nodePath: member.nodePath,
         approvalPolicy: member.approvalMode === 'never' ? 'never' : 'on-request',
         approvalsReviewer: member.approvalMode === 'auto_review' ? 'auto_review' : 'user',
@@ -2607,7 +2625,7 @@ export class SwarmOrchestrator extends EventEmitter {
       }
     }
 
-    if (member.threadId && adapter.isConnected()) {
+    if (member.threadId) {
       try {
         await adapter.unsubscribeThread?.(member.threadId);
       } catch {
@@ -3420,7 +3438,7 @@ export class SwarmOrchestrator extends EventEmitter {
     };
     assertIdle();
     const adapter = this.getRuntimeAdapter(member.runtime);
-    if (member.threadId && adapter.isConnected() && member.killed) {
+    if (member.threadId && member.killed) {
       await adapter.unsubscribeThread?.(member.threadId).catch(() => {});
       assertIdle();
     }
@@ -3940,6 +3958,7 @@ export class SwarmOrchestrator extends EventEmitter {
     const adapter = this.getRuntimeAdapter(member.runtime);
     if (!adapter.resumeThread || !member.threadId) throw new Error(`Cannot resume @${member.name}.`);
     const options = {
+      swarmId,
       threadId: member.threadId, cwd: member.cwd, model: member.model, sandbox: member.sandbox,
       approvalPolicy: member.approvalMode === 'never' ? 'never' : 'on-request',
       approvalsReviewer: member.approvalMode === 'auto_review' ? 'auto_review' : 'user',

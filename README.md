@@ -158,6 +158,7 @@ Monitor every swarm across all conversations from the **Codex Swarms** left-side
   - `AGY_BIN` — Explicit path to the optional `agy` executable
   - `AGY_CODEX_SWARMS_DATA_DIR` — Override swarm & usage storage directory (defaults to `${PLUGIN_DATA}`)
   - `AGY_CODEX_SWARMS_PLUGIN_DIR` — Override plugin install target directory for `npm run install:plugin`
+  - `AGY_CODEX_SWARMS_MAX_WORKERS_PER_CODEX` — Max active Codex workers per `codex app-server` shard before spawning another isolated process (default `6`, range `1–32`)
 
 ## Development
 

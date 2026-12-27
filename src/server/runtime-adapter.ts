@@ -29,6 +29,8 @@ export interface RuntimeImageInput {
 }
 
 export interface RuntimeStartThreadOptions {
+  /** Optional swarm ID used to isolate and shard worker runtime processes per swarm. */
+  swarmId?: string;
   model: string;
   cwd: string;
   sandbox: SandboxMode;
@@ -64,6 +66,8 @@ export interface RuntimeStartTurnOptions {
 }
 
 export interface RuntimeForkOrResumeOptions {
+  /** Optional swarm ID used to isolate and shard worker runtime processes per swarm. */
+  swarmId?: string;
   threadId: string;
   cwd?: string;
   model?: string;

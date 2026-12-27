@@ -24,6 +24,8 @@ export interface DynamicToolDefinition {
 }
 
 export interface StartThreadOptions {
+  /** Optional swarm ID used by CodexAppServerPool to isolate and shard processes per swarm. */
+  swarmId?: string;
   model: string;
   cwd: string;
   sandbox: 'read-only' | 'workspace-write' | 'danger-full-access';
@@ -61,6 +63,39 @@ interface PendingRpc {
   timer: NodeJS.Timeout;
 }
 
+export interface CodexClientOptions {
+  label?: string;
+  skipInitialModelList?: boolean;
+}
+
+export interface CodexPoolOptions {
+  maxWorkersPerProcess?: number;
+  idleShardTtlMs?: number;
+  clientFactory?: (opts?: CodexClientOptions) => CodexAppServerClient;
+}
+
+export interface CodexPoolStats {
+  controlConnected: boolean;
+  totalShards: number;
+  maxWorkersPerProcess: number;
+  shards: Array<{
+    id: string;
+    swarmId: string;
+    connected: boolean;
+    activeThreads: number;
+    startingThreads: number;
+  }>;
+}
+
+export const DEFAULT_MAX_WORKERS_PER_CODEX_SERVER = 6;
+export const DEFAULT_IDLE_SHARD_TTL_MS = 60_000;
+
+function configuredMaxWorkersPerServer(): number {
+  const raw = Number(process.env.AGY_CODEX_SWARMS_MAX_WORKERS_PER_CODEX ?? '');
+  if (!Number.isFinite(raw) || raw < 1) return DEFAULT_MAX_WORKERS_PER_CODEX_SERVER;
+  return Math.max(1, Math.min(32, Math.floor(raw)));
+}
+
 export class CodexAppServerClient extends EventEmitter {
   private proc: ChildProcess | null = null;
   private procGeneration = 0;
@@ -70,6 +105,14 @@ export class CodexAppServerClient extends EventEmitter {
   private pending = new Map<number, PendingRpc>();
   private connected = false;
   private cachedModels: CodexModelInfo[] = [];
+  private readonly logPrefix: string;
+  private readonly skipInitialModelList: boolean;
+
+  constructor(opts: CodexClientOptions = {}) {
+    super();
+    this.logPrefix = opts.label ? `[agy-codex-swarms:codex:${opts.label}]` : '[agy-codex-swarms:codex]';
+    this.skipInitialModelList = Boolean(opts.skipInitialModelList);
+  }
 
   getBinaryInfo(): CodexBinaryInfo | null {
     return this.binaryInfo;
@@ -143,7 +186,7 @@ export class CodexAppServerClient extends EventEmitter {
       if (!isCurrent()) return;
       const text = chunk.toString('utf8').trim();
       if (text) {
-        process.stderr.write(`[agy-codex-swarms:codex] ${text}\n`);
+        process.stderr.write(`${this.logPrefix} ${text}\n`);
       }
     });
 
@@ -157,7 +200,7 @@ export class CodexAppServerClient extends EventEmitter {
 
     const onError = (err: Error) => {
       if (!isCurrent()) return;
-      process.stderr.write(`[agy-codex-swarms:codex] app-server error: ${err.message}\n`);
+      process.stderr.write(`${this.logPrefix} app-server error: ${err.message}\n`);
       const wasConnected = this.connected;
       this.disconnect(err, true);
       if (wasConnected) this.emit('exit', { code: null, signal: null });
@@ -185,10 +228,12 @@ export class CodexAppServerClient extends EventEmitter {
       throw err;
     }
 
-    try {
-      await this.listModels(true);
-    } catch (err) {
-      process.stderr.write(`[agy-codex-swarms:codex] initial model/list failed: ${(err as Error).message}\n`);
+    if (!this.skipInitialModelList) {
+      try {
+        await this.listModels(true);
+      } catch (err) {
+        process.stderr.write(`${this.logPrefix} initial model/list failed: ${(err as Error).message}\n`);
+      }
     }
   }
 
@@ -336,7 +381,7 @@ export class CodexAppServerClient extends EventEmitter {
     if (opts.serviceTier === 'fast') params.serviceTier = 'fast';
     if (opts.config) params.config = opts.config;
 
-    const res = await this.call<Record<string, unknown>>('thread/start', params, 45000);
+    const res = await this.call<Record<string, unknown>>('thread/start', params, 60000);
     const thread = res.thread as { id?: string } | undefined;
     if (!thread?.id) {
       throw new Error(`thread/start did not return thread.id: ${JSON.stringify(res)}`);
@@ -345,6 +390,7 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   async forkThread(params: {
+    swarmId?: string;
     threadId: string;
     cwd?: string;
     model?: string;
@@ -354,7 +400,8 @@ export class CodexAppServerClient extends EventEmitter {
     approvalsReviewer?: 'user' | 'auto_review';
     excludeTurns?: boolean;
   }): Promise<{ threadId: string }> {
-    const res = await this.call<Record<string, unknown>>('thread/fork', params, 45000);
+    const { swarmId: _swarmId, ...rpcParams } = params;
+    const res = await this.call<Record<string, unknown>>('thread/fork', rpcParams, 60000);
     const thread = res.thread as { id?: string } | undefined;
     if (!thread?.id) {
       throw new Error(`thread/fork did not return thread.id: ${JSON.stringify(res)}`);
@@ -363,6 +410,7 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   async resumeThread(params: {
+    swarmId?: string;
     threadId: string;
     cwd?: string;
     model?: string;
@@ -372,7 +420,8 @@ export class CodexAppServerClient extends EventEmitter {
     approvalsReviewer?: 'user' | 'auto_review';
     excludeTurns?: boolean;
   }): Promise<{ threadId: string }> {
-    const res = await this.call<Record<string, unknown>>('thread/resume', params, 45000);
+    const { swarmId: _swarmId, ...rpcParams } = params;
+    const res = await this.call<Record<string, unknown>>('thread/resume', rpcParams, 60000);
     const thread = res.thread as { id?: string } | undefined;
     return { threadId: thread?.id ?? params.threadId };
   }
@@ -459,7 +508,7 @@ export class CodexAppServerClient extends EventEmitter {
     if (opts.serviceTier) params.serviceTier = opts.serviceTier;
     if (opts.cwd) params.cwd = opts.cwd;
 
-    const res = await this.call<Record<string, unknown>>('turn/start', params, 45000);
+    const res = await this.call<Record<string, unknown>>('turn/start', params, 60000);
     const turn = res.turn as { id?: string } | undefined;
     return { turnId: turn?.id ?? '' };
   }
@@ -492,11 +541,502 @@ export class CodexAppServerClient extends EventEmitter {
   }
 }
 
+interface PoolShard {
+  id: string;
+  swarmId: string;
+  client: CodexAppServerClient;
+  threads: Set<string>;
+  startingThreads: number;
+  idleTimer: NodeJS.Timeout | null;
+  retired: boolean;
+}
+
+/**
+ * Per-swarm, worker-capped pool of `codex app-server` processes.
+ * - Keeps swarms completely isolated so a busy marathon swarm never queues
+ *   threads, shell commands, or Windows sandbox ACL setup for another swarm.
+ * - Automatically shards large swarms across multiple `codex app-server`
+ *   processes (default max 6 active workers per server).
+ * - Uses a dedicated lightweight control client for model/quota/usage reads so
+ *   telemetry never stalls behind worker turns.
+ * - Reclaims idle worker shards automatically after `idleShardTtlMs`.
+ */
+export class CodexAppServerPool extends EventEmitter {
+  readonly maxWorkersPerProcess: number;
+  private readonly idleShardTtlMs: number;
+  private readonly clientFactory: (opts?: CodexClientOptions) => CodexAppServerClient;
+  private controlClient: CodexAppServerClient | null = null;
+  private shardsBySwarm = new Map<string, PoolShard[]>();
+  private threadToShard = new Map<string, PoolShard>();
+  private pendingServerRequests = new Map<
+    string | number,
+    { shardId: string; client: CodexAppServerClient; originalId: string | number }
+  >();
+  private cachedModels: CodexModelInfo[] = [];
+  private binaryInfo: CodexBinaryInfo | null = null;
+  private nextShardSeq = 1;
+  private shuttingDown = false;
+
+  constructor(opts: CodexPoolOptions = {}) {
+    super();
+    this.maxWorkersPerProcess = Math.max(
+      1,
+      Math.min(32, Math.floor(opts.maxWorkersPerProcess ?? configuredMaxWorkersPerServer())),
+    );
+    this.idleShardTtlMs = Math.max(0, opts.idleShardTtlMs ?? DEFAULT_IDLE_SHARD_TTL_MS);
+    this.clientFactory = opts.clientFactory ?? ((clientOpts) => new CodexAppServerClient(clientOpts));
+  }
+
+  private allShards(): PoolShard[] {
+    const out: PoolShard[] = [];
+    for (const list of this.shardsBySwarm.values()) out.push(...list);
+    return out;
+  }
+
+  private getOrCreateControlClient(): CodexAppServerClient {
+    if (this.controlClient) return this.controlClient;
+    const client = this.clientFactory({
+      label: 'control',
+      skipInitialModelList: this.cachedModels.length > 0,
+    });
+    client.on('notification', (n: JsonRpcNotification) => {
+      if (this.controlClient === client) this.emit('notification', n);
+    });
+    client.on('exit', () => {
+      if (this.controlClient === client) {
+        this.controlClient = null;
+      }
+    });
+    this.controlClient = client;
+    return client;
+  }
+
+  private syncMetadataFrom(client: CodexAppServerClient): void {
+    const info = client.getBinaryInfo();
+    if (info) this.binaryInfo = info;
+    const models = client.getCachedModels();
+    if (models.length > 0) this.cachedModels = models;
+  }
+
+  private clearIdleTimer(shard: PoolShard): void {
+    if (shard.idleTimer) {
+      clearTimeout(shard.idleTimer);
+      shard.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleReclaim(shard: PoolShard): void {
+    this.clearIdleTimer(shard);
+    if (this.shuttingDown || shard.retired || shard.threads.size > 0 || shard.startingThreads > 0) return;
+    if (this.idleShardTtlMs === 0) {
+      this.retireShard(shard, false);
+      return;
+    }
+    shard.idleTimer = setTimeout(() => {
+      shard.idleTimer = null;
+      if (shard.threads.size === 0 && shard.startingThreads === 0 && !shard.retired) {
+        this.retireShard(shard, false);
+      }
+    }, this.idleShardTtlMs);
+    shard.idleTimer.unref?.();
+  }
+
+  private dropPendingRequestsForShard(shardId: string): void {
+    for (const [poolId, entry] of this.pendingServerRequests.entries()) {
+      if (entry.shardId === shardId) this.pendingServerRequests.delete(poolId);
+    }
+  }
+
+  private detachShard(shard: PoolShard): string[] {
+    this.clearIdleTimer(shard);
+    this.dropPendingRequestsForShard(shard.id);
+    const affected = [...shard.threads];
+    for (const tid of affected) {
+      if (this.threadToShard.get(tid) === shard) this.threadToShard.delete(tid);
+    }
+    shard.threads.clear();
+    const list = this.shardsBySwarm.get(shard.swarmId);
+    if (list) {
+      const next = list.filter((s) => s !== shard);
+      if (next.length > 0) this.shardsBySwarm.set(shard.swarmId, next);
+      else this.shardsBySwarm.delete(shard.swarmId);
+    }
+    return affected;
+  }
+
+  private retireShard(shard: PoolShard, emitExit: boolean, exitInfo?: { code: number | null; signal: NodeJS.Signals | null }): void {
+    if (shard.retired) return;
+    shard.retired = true;
+    const affected = this.detachShard(shard);
+    void shard.client.shutdown().catch(() => {});
+    if (emitExit && affected.length > 0) {
+      this.emit('exit', {
+        code: exitInfo?.code ?? null,
+        signal: exitInfo?.signal ?? null,
+        swarmId: shard.swarmId,
+        shardId: shard.id,
+        threadIds: affected,
+      });
+    }
+  }
+
+  private createShard(swarmId: string): PoolShard {
+    const seq = this.nextShardSeq++;
+    const shortSwarm = swarmId.replace(/[^A-Za-z0-9_-]/g, '').slice(-8) || 'default';
+    const id = `${shortSwarm}#${seq}`;
+    const client = this.clientFactory({
+      label: id,
+      skipInitialModelList: this.cachedModels.length > 0,
+    });
+    const shard: PoolShard = {
+      id,
+      swarmId,
+      client,
+      threads: new Set<string>(),
+      startingThreads: 0,
+      idleTimer: null,
+      retired: false,
+    };
+
+    client.on('notification', (n: JsonRpcNotification) => {
+      if (!shard.retired) this.emit('notification', n);
+    });
+    client.on('serverRequest', (req: JsonRpcServerRequest) => {
+      if (shard.retired) return;
+      const poolId = `${shard.id}:${String(req.id)}`;
+      this.pendingServerRequests.set(poolId, { shardId: shard.id, client, originalId: req.id });
+      this.emit('serverRequest', { ...req, id: poolId });
+    });
+    client.on('exit', (info: { code?: number | null; signal?: NodeJS.Signals | null } = {}) => {
+      if (shard.retired) return;
+      shard.retired = true;
+      const affected = this.detachShard(shard);
+      if (affected.length > 0) {
+        this.emit('exit', {
+          code: info.code ?? null,
+          signal: info.signal ?? null,
+          swarmId: shard.swarmId,
+          shardId: shard.id,
+          threadIds: affected,
+        });
+      }
+    });
+
+    const list = this.shardsBySwarm.get(swarmId) ?? [];
+    list.push(shard);
+    this.shardsBySwarm.set(swarmId, list);
+    return shard;
+  }
+
+  private reserveShard(swarmId: string): PoolShard {
+    const key = swarmId.trim() || 'default';
+    const existing = (this.shardsBySwarm.get(key) ?? []).filter((s) => !s.retired);
+    let best: PoolShard | null = null;
+    let bestLoad = Infinity;
+    for (const shard of existing) {
+      const load = shard.threads.size + shard.startingThreads;
+      if (load < this.maxWorkersPerProcess && load < bestLoad) {
+        best = shard;
+        bestLoad = load;
+      }
+    }
+    const chosen = best ?? this.createShard(key);
+    this.clearIdleTimer(chosen);
+    chosen.startingThreads += 1;
+    return chosen;
+  }
+
+  private releaseReservation(shard: PoolShard): void {
+    shard.startingThreads = Math.max(0, shard.startingThreads - 1);
+    if (shard.threads.size === 0 && shard.startingThreads === 0) {
+      this.scheduleIdleReclaim(shard);
+    }
+  }
+
+  private bindThread(shard: PoolShard, threadId: string): void {
+    const prev = this.threadToShard.get(threadId);
+    if (prev && prev !== shard) {
+      prev.threads.delete(threadId);
+      if (prev.threads.size === 0 && prev.startingThreads === 0) this.scheduleIdleReclaim(prev);
+    }
+    this.clearIdleTimer(shard);
+    shard.threads.add(threadId);
+    this.threadToShard.set(threadId, shard);
+  }
+
+  getBinaryInfo(): CodexBinaryInfo | null {
+    if (this.binaryInfo) return this.binaryInfo;
+    const ctrlInfo = this.controlClient?.getBinaryInfo();
+    if (ctrlInfo) {
+      this.binaryInfo = ctrlInfo;
+      return ctrlInfo;
+    }
+    for (const shard of this.allShards()) {
+      const info = shard.client.getBinaryInfo();
+      if (info) {
+        this.binaryInfo = info;
+        return info;
+      }
+    }
+    return null;
+  }
+
+  getRuntimeBinaryInfo(): RuntimeBinaryInfo {
+    try {
+      return { runtime: 'codex', available: true, ...(this.getBinaryInfo() ?? locateCodexBinary()) };
+    } catch (err) {
+      return {
+        runtime: 'codex',
+        available: false,
+        path: null,
+        version: null,
+        source: 'not-found',
+        error: (err as Error).message,
+      };
+    }
+  }
+
+  isConnected(): boolean {
+    if (this.controlClient?.isConnected()) return true;
+    for (const shard of this.allShards()) {
+      if (!shard.retired && shard.client.isConnected()) return true;
+    }
+    return false;
+  }
+
+  getCachedModels(): CodexModelInfo[] {
+    return this.cachedModels;
+  }
+
+  getPoolStats(): CodexPoolStats {
+    const shards = this.allShards()
+      .filter((s) => !s.retired)
+      .map((s) => ({
+        id: s.id,
+        swarmId: s.swarmId,
+        connected: s.client.isConnected(),
+        activeThreads: s.threads.size,
+        startingThreads: s.startingThreads,
+      }));
+    return {
+      controlConnected: Boolean(this.controlClient?.isConnected()),
+      totalShards: shards.length,
+      maxWorkersPerProcess: this.maxWorkersPerProcess,
+      shards,
+    };
+  }
+
+  async ensureStarted(): Promise<void> {
+    const ctrl = this.getOrCreateControlClient();
+    await ctrl.ensureStarted();
+    this.syncMetadataFrom(ctrl);
+  }
+
+  async listModels(includeHidden = false): Promise<CodexModelInfo[]> {
+    const ctrl = this.getOrCreateControlClient();
+    const list = await ctrl.listModels(includeHidden);
+    this.syncMetadataFrom(ctrl);
+    return list;
+  }
+
+  async readAccountRateLimits(): Promise<Record<string, unknown>> {
+    const ctrl = this.getOrCreateControlClient();
+    return ctrl.readAccountRateLimits();
+  }
+
+  async readAccountTokenUsage(): Promise<Record<string, unknown>> {
+    const ctrl = this.getOrCreateControlClient();
+    return ctrl.readAccountTokenUsage();
+  }
+
+  async listRecentThreads(limit = 20) {
+    const ctrl = this.getOrCreateControlClient();
+    return ctrl.listRecentThreads(limit);
+  }
+
+  async startThread(opts: StartThreadOptions): Promise<{ threadId: string; raw: Record<string, unknown> }> {
+    const swarmId = opts.swarmId?.trim() || 'default';
+    const shard = this.reserveShard(swarmId);
+    try {
+      const res = await shard.client.startThread(opts);
+      this.syncMetadataFrom(shard.client);
+      this.bindThread(shard, res.threadId);
+      return res;
+    } finally {
+      this.releaseReservation(shard);
+    }
+  }
+
+  async forkThread(params: RuntimeForkOrResumeOptions): Promise<{ threadId: string }> {
+    const swarmId = params.swarmId?.trim() || 'default';
+    const parentShard = this.threadToShard.get(params.threadId);
+    const parentLoad = parentShard && !parentShard.retired
+      ? parentShard.threads.size + parentShard.startingThreads
+      : Infinity;
+    if (parentShard && !parentShard.retired && parentShard.swarmId === swarmId && parentLoad < this.maxWorkersPerProcess) {
+      this.clearIdleTimer(parentShard);
+      parentShard.startingThreads += 1;
+      try {
+        const res = await parentShard.client.forkThread(params);
+        this.syncMetadataFrom(parentShard.client);
+        this.bindThread(parentShard, res.threadId);
+        return res;
+      } finally {
+        this.releaseReservation(parentShard);
+      }
+    }
+
+    const shard = this.reserveShard(swarmId);
+    try {
+      const res = await shard.client.forkThread(params);
+      this.syncMetadataFrom(shard.client);
+      this.bindThread(shard, res.threadId);
+      return res;
+    } catch (err) {
+      const msg = (err as Error).message || '';
+      if (parentShard && !parentShard.retired && parentShard !== shard && /not found|not loaded|unknown thread/i.test(msg)) {
+        this.clearIdleTimer(parentShard);
+        parentShard.startingThreads += 1;
+        try {
+          const res = await parentShard.client.forkThread(params);
+          this.syncMetadataFrom(parentShard.client);
+          this.bindThread(parentShard, res.threadId);
+          return res;
+        } finally {
+          this.releaseReservation(parentShard);
+        }
+      }
+      throw err;
+    } finally {
+      this.releaseReservation(shard);
+    }
+  }
+
+  async resumeThread(params: RuntimeForkOrResumeOptions): Promise<{ threadId: string }> {
+    const existing = this.threadToShard.get(params.threadId);
+    if (existing && !existing.retired) {
+      this.clearIdleTimer(existing);
+      existing.startingThreads += 1;
+      try {
+        const res = await existing.client.resumeThread(params);
+        this.syncMetadataFrom(existing.client);
+        this.bindThread(existing, res.threadId);
+        return res;
+      } finally {
+        this.releaseReservation(existing);
+      }
+    }
+    const swarmId = params.swarmId?.trim() || 'default';
+    const shard = this.reserveShard(swarmId);
+    try {
+      const res = await shard.client.resumeThread(params);
+      this.syncMetadataFrom(shard.client);
+      this.bindThread(shard, res.threadId);
+      return res;
+    } finally {
+      this.releaseReservation(shard);
+    }
+  }
+
+  private requireShardForThread(threadId: string): PoolShard {
+    const shard = this.threadToShard.get(threadId);
+    if (!shard || shard.retired) {
+      throw new Error(`Thread not loaded: ${threadId}`);
+    }
+    return shard;
+  }
+
+  async startTurn(opts: StartTurnOptions): Promise<{ turnId: string }> {
+    const shard = this.requireShardForThread(opts.threadId);
+    return shard.client.startTurn(opts);
+  }
+
+  async steerTurn(params: {
+    threadId: string;
+    expectedTurnId: string;
+    images?: RuntimeImageInput[];
+    text: string;
+  }): Promise<{ turnId: string }> {
+    const shard = this.requireShardForThread(params.threadId);
+    return shard.client.steerTurn(params);
+  }
+
+  async interruptTurn(threadId: string, turnId: string): Promise<void> {
+    const shard = this.threadToShard.get(threadId);
+    if (!shard || shard.retired || !shard.client.isConnected()) return;
+    await shard.client.interruptTurn(threadId, turnId);
+  }
+
+  async compactThread(threadId: string): Promise<void> {
+    const shard = this.requireShardForThread(threadId);
+    await shard.client.compactThread(threadId);
+  }
+
+  async unsubscribeThread(threadId: string): Promise<void> {
+    const shard = this.threadToShard.get(threadId);
+    if (!shard) return;
+    this.threadToShard.delete(threadId);
+    shard.threads.delete(threadId);
+    try {
+      if (!shard.retired && shard.client.isConnected()) {
+        await shard.client.unsubscribeThread(threadId);
+      }
+    } finally {
+      if (!shard.retired && shard.threads.size === 0 && shard.startingThreads === 0) {
+        this.scheduleIdleReclaim(shard);
+      }
+    }
+  }
+
+  respondToServerRequest(id: string | number, result: Record<string, unknown>): void {
+    const entry = this.pendingServerRequests.get(id);
+    if (!entry) return;
+    this.pendingServerRequests.delete(id);
+    try {
+      entry.client.respondToServerRequest(entry.originalId, result);
+    } catch {
+      // Shard may have exited while the request was pending.
+    }
+  }
+
+  respondErrorToServerRequest(id: string | number, code: number, message: string): void {
+    const entry = this.pendingServerRequests.get(id);
+    if (!entry) return;
+    this.pendingServerRequests.delete(id);
+    try {
+      entry.client.respondErrorToServerRequest(entry.originalId, code, message);
+    } catch {
+      // Shard may have exited while the request was pending.
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    const tasks: Array<Promise<void>> = [];
+    for (const shard of this.allShards()) {
+      shard.retired = true;
+      this.clearIdleTimer(shard);
+      tasks.push(shard.client.shutdown().catch(() => {}));
+    }
+    this.shardsBySwarm.clear();
+    this.threadToShard.clear();
+    this.pendingServerRequests.clear();
+    if (this.controlClient) {
+      const ctrl = this.controlClient;
+      this.controlClient = null;
+      tasks.push(ctrl.shutdown().catch(() => {}));
+    }
+    await Promise.all(tasks);
+  }
+}
+
+export type CodexClientLike = CodexAppServerClient | CodexAppServerPool;
+
 /** Preserve the native client API for approvals, quota reads and existing consumers. */
 export class CodexRuntimeAdapter extends EventEmitter implements WorkerRuntimeAdapter {
   readonly runtime = 'codex' as const;
 
-  constructor(readonly client = new CodexAppServerClient()) {
+  constructor(readonly client: CodexClientLike = new CodexAppServerPool()) {
     super();
     client.on('notification', (event: JsonRpcNotification) =>
       this.emit('notification', { ...event, runtime: this.runtime }));
