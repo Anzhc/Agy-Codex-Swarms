@@ -22,9 +22,11 @@
         </div>
         <div class="header-right">
           <nav class="primary-nav" role="tablist" aria-label="Command Center sections">
-            <button type="button" class="pnav-btn active" data-center-view="cards" role="tab" aria-selected="true">Fleet</button>
-            <button type="button" class="pnav-btn" data-center-view="graph" role="tab" aria-selected="false">Global Graph</button>
-            <button type="button" class="pnav-btn" data-center-view="usage" role="tab" aria-selected="false">Usage &amp; Drain</button>
+            <button type="button" id="tab-cards" class="pnav-btn active" data-center-view="cards" role="tab" aria-selected="true">Fleet</button>
+            <button type="button" id="tab-graph" class="pnav-btn" data-center-view="graph" role="tab" aria-selected="false">Global Graph</button>
+            <button type="button" id="tab-usage" class="pnav-btn" data-center-view="usage" role="tab" aria-selected="false">Usage &amp; Drain</button>
+            <button type="button" id="tab-customization" class="pnav-btn" data-center-view="customization" role="tab" aria-selected="false">Customization</button>
+            <button type="button" id="tab-debug" class="pnav-btn" data-center-view="debug" role="tab" aria-selected="false">Debug</button>
           </nav>
           <input id="fleet-search" class="input search-input" type="search" placeholder="Search swarms, workspaces, models…" aria-label="Search fleet" />
         </div>
@@ -143,7 +145,13 @@
       </section>
 
       <!-- View 3: Usage, Tokens & Historical Drain Analytics -->
-      <section id="usage-view" class="usage-view hidden" aria-label="Usage and quota"></section>
+      <section id="usage-view" class="usage-view hidden" role="tabpanel" aria-labelledby="tab-usage"></section>
+
+      <!-- View 4: User Custom Instruction Sets (Orchestrator & Sub-Orchestrator Only) -->
+      <section id="customization-view" class="customization-view hidden" role="tabpanel" aria-labelledby="tab-customization"></section>
+
+      <!-- View 5: Runtime & Server Debug Diagnostics -->
+      <section id="debug-view" class="debug-view hidden" role="tabpanel" aria-labelledby="tab-debug"></section>
 
       <!-- Slide-over Peek Drawer (Modernized Full-Parity Swarm Inspector) -->
       <div id="drawer-backdrop" class="drawer-backdrop hidden">
@@ -259,6 +267,16 @@
           <div id="doc-modal-body" class="doc-modal-body"></div>
         </div>
       </div>
+
+      <!-- Native Confirmation Dialog (Modern Web Guidance) -->
+      <dialog id="confirm-dialog" class="cc-dialog" closedby="any" aria-labelledby="confirm-dialog-title">
+        <h1 id="confirm-dialog-title" class="cc-dialog-title">Confirm action</h1>
+        <p id="confirm-dialog-body" class="cc-dialog-body muted"></p>
+        <form method="dialog" class="cc-dialog-actions">
+          <button type="submit" value="cancel" class="btn btn-sm" autofocus>Cancel</button>
+          <button id="confirm-dialog-ok" type="submit" value="confirm" class="btn btn-danger btn-sm">Confirm</button>
+        </form>
+      </dialog>
 
       <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
     </div>

@@ -12,7 +12,7 @@ import { z } from 'zod';
 import {
   DEFAULT_TEXT_PREVIEW_MAX_BYTES, ensureImageThumbnailAsync, isTextPreviewableArtifact, readTextPreviewSliceAsync,
 } from './artifact-media.js';
-import { inferArtifactKind, isReservedChannel } from './board-store.js';
+import { inferArtifactKind, isDeepChannel } from './board-store.js';
 import { snapshotArtifact, SwarmOrchestrator } from './orchestrator.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
 import type { BoardMessage, SwarmArtifact, SwarmMember, SwarmSnapshot, WorkerEvent } from './types.js';
@@ -276,7 +276,7 @@ function summarizeSnapshotForModel(snap: SwarmSnapshot, opts: StatusOptions): st
     const tierFlag = m.serviceTier === 'fast' ? ', fast' : '';
     const act = m.activity ? ` — ${m.activity}` : '';
     const labels = [
-      m.tier === 'sub_orchestrator' ? 'lead' : m.tier === 'overseer' ? 'overseer' : '',
+      m.tier === 'sub_orchestrator' ? 'lead' : m.tier === 'overseer' ? 'overseer' : m.tier === 'deep_worker' ? 'deep' : '',
       m.runtime === 'gemini' ? 'gemini' : '',
       m.parent ? `parent=@${m.parent}` : '',
       m.overseerMode ? `overseerMode=${m.overseerMode}` : '',
@@ -992,14 +992,15 @@ export function createAgyCodexSwarmsMcpServer(opts: {
     'codex_swarm_models',
     {
       title: 'List Codex and Gemini Models',
-      description: 'List local Codex and Gemini runtime availability and model reasoning efforts.',
+      description: 'List local Codex and Gemini runtime availability and model reasoning efforts. Pass refresh=true to re-probe codex and agy binaries.',
       inputSchema: strictInput({
         include_hidden: z.boolean().optional().describe('Include hidden/internal models.'),
+        refresh: z.boolean().optional().describe('Force re-probing local codex and agy binaries (useful if agy failed discovery at startup).'),
       }),
     },
     async (args) => {
       try {
-        const res = await orchestrator.listModels(Boolean(args.include_hidden));
+        const res = await orchestrator.listModels(Boolean(args.include_hidden), Boolean(args.refresh));
         const lines = [
           ...Object.values(res.runtimes).flatMap((info) => [
             `${info.runtime}: ${info.available ? 'available' : 'not-found'} (${info.version ?? '?'}) ${info.path ?? ''}`,
@@ -1069,8 +1070,13 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           groups: args.groups,
         });
         const { id, title, workspaceDir, worktreeRoot, conversationId, conversationTitle, archived } = swarm;
-        return okJson(
+        const customCtx = orchestrator.customizations.buildOrchestratorContext('root');
+        const initText = [
           `Initialized Codex Swarm "${swarm.title}" (id=${swarm.id}${swarm.conversationId ? `, conv=${swarm.conversationId}` : ''}) in ${swarm.workspaceDir}. Emit ${SIDECAR_PILL} in your message so the user can open the live side pane in one click.`,
+          customCtx.text,
+        ].filter(Boolean).join('\n\n');
+        return okJson(
+          initText,
           {
             activeSwarmId: id, conversationId,
             swarm: {
@@ -1078,6 +1084,13 @@ export function createAgyCodexSwarmsMcpServer(opts: {
               head: orchestrator.store.getHeadSeq(id),
               groups: Object.values(swarm.groups).map(({ id, label }) => ({ id, label })),
             },
+            ...(customCtx.text && {
+              customizations: {
+                mandatoryIds: customCtx.mandatoryIds,
+                optionalCount: customCtx.optionalCount,
+                allowModelCreate: orchestrator.customizations.getSettings().allowModelCreate,
+              },
+            }),
           },
         );
       } catch (err) {
@@ -1419,6 +1432,7 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           .optional()
           .describe('Max characters per board message before truncation (default 4000 for multi-message reads, 24000 when limit=1).'),
         include_teams: z.boolean().optional().describe('Legacy option. All channels are included by default.'),
+        include_deep: z.boolean().optional().describe('Include private deep-worker channels (deep:*). Default false unless channel explicitly targets a deep:* channel.'),
         leads_only: leadsOnly,
         agent: z.string().optional().describe('Filter board posts by sender name.'),
         channel: z.string().optional().describe('Filter by channel/group slug. Omit or pass "all" for all channels.'),
@@ -1462,14 +1476,21 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         }
 
         const limit = args.limit ?? 40;
+        const explicitDeep = isDeepChannel(args.channel);
         const allMatchingRaw = orchestrator.store.getMessages(swarm.id, {
           sinceSeq: args.since_seq,
           agent: args.agent,
           channel: args.channel === 'all' ? undefined : args.channel,
         });
+        const deepFiltered = args.include_deep || explicitDeep
+          ? allMatchingRaw
+          : allMatchingRaw.filter(m => !isDeepChannel(m.channel));
         const allMatching = args.leads_only
-          ? allMatchingRaw.filter(m => isReservedChannel(m.channel ?? 'main') || m.mentions.includes('coordinator') || m.all)
-          : allMatchingRaw;
+          ? deepFiltered.filter(m => {
+              const ch = m.channel ?? 'main';
+              return ch === 'main' || ch === 'leads' || ch === 'overseer' || m.mentions.includes('coordinator') || m.all;
+            })
+          : deepFiltered;
         const forwardPage = args.since_seq !== undefined && args.since_seq > 0;
         const sliced = allMatching.length > limit
           ? (forwardPage ? allMatching.slice(0, limit) : allMatching.slice(-limit))
@@ -2175,6 +2196,123 @@ export function createAgyCodexSwarmsMcpServer(opts: {
     },
   );
 
+  // Orchestrator-only user custom instruction sets (.md)
+  server.registerTool(
+    'codex_swarm_customizations',
+    {
+      title: 'User Custom Instruction Sets (Orchestrator Only)',
+      description:
+        'Discover, selectively read, and (when permitted) expand or create user-defined Markdown instruction sets (roles, strategies, workflows). Mandatory docs must always be read/followed; optional docs should ONLY be read when relevant to the current task to avoid context pollution. Orchestrator and sub-orchestrator only.',
+      inputSchema: strictInput({
+        action: z.enum(['list', 'read', 'expand', 'create']),
+        id: z.string().optional().describe('Customization slug ID (required for read/expand; optional slug for create).'),
+        query: z.string().optional().describe('Keywords to filter metadata during list (matches id, title, category, when, tags).'),
+        category: z.string().optional().describe('Filter or set category (e.g. role, strategy, workflow, policy, checklist, custom).'),
+        status: z.enum(['mandatory', 'optional', 'all']).optional().describe('Optional filter for list (default all active = mandatory + optional).'),
+        title: z.string().optional().describe('Title for action="create".'),
+        when: z.string().optional().describe('Short circumstance/trigger summary for when this instruction set applies.'),
+        tags: z.array(z.string()).optional().describe('Optional keywords for discovery.'),
+        mode: z.enum(['append', 'replace']).optional().describe('For action="expand": append (default) or replace body.'),
+        content: z.string().optional().describe('Markdown content for action="expand" or action="create".'),
+      }),
+    },
+    async (args) => {
+      try {
+        if (args.action === 'list') {
+          const items = orchestrator.customizations.list({
+            enabledOnly: true,
+            status: args.status,
+            category: args.category,
+            query: args.query,
+            tags: args.tags,
+          });
+          const settings = orchestrator.customizations.getSettings();
+          const lines = items.length > 0
+            ? [
+                `User Customizations (${items.length} active; read ONLY task-relevant optional docs via action="read"):`,
+                ...items.map((item) => {
+                  const tagStr = item.tags.length ? ` {${item.tags.join(', ')}}` : '';
+                  const exp = item.allowModelExpand ? ' [expandable]' : '';
+                  return `- [${item.status.toUpperCase()}] \`${item.id}\` (${item.category}) ${item.title}${item.when ? ` — ${item.when}` : ''}${tagStr}${exp}`;
+                }),
+              ]
+            : ['No matching active user customizations.'];
+          return okJson(lines.join('\n'), {
+            count: items.length,
+            settings,
+            items: items.map(({ id, title, category, status, when, tags, allowModelExpand, updatedAt }) => ({
+              id, title, category, status, when, tags, allowModelExpand, updatedAt,
+            })),
+          });
+        }
+        if (args.action === 'read') {
+          const id = required(args.id, 'id', 'read');
+          const doc = orchestrator.customizations.read(id);
+          if (doc.status === 'disabled') {
+            throw new Error(`Customization "${doc.id}" is disabled.`);
+          }
+          const header = `[${doc.status.toUpperCase()}] ${doc.title} (${doc.id}.md, category=${doc.category}${doc.allowModelExpand ? ', expandable' : ''})${doc.when ? `\nWhen: ${doc.when}` : ''}`;
+          return okJson(`${header}\n\n${doc.content}`, {
+            id: doc.id,
+            title: doc.title,
+            category: doc.category,
+            status: doc.status,
+            when: doc.when,
+            tags: doc.tags,
+            allowModelExpand: doc.allowModelExpand,
+            updatedAt: doc.updatedAt,
+            content: doc.content,
+          });
+        }
+        if (args.action === 'expand') {
+          const id = required(args.id, 'id', 'expand');
+          const content = required(args.content, 'content', 'expand');
+          const updated = orchestrator.customizations.modelExpand({
+            id,
+            mode: args.mode,
+            content,
+            when: args.when,
+            tags: args.tags,
+          });
+          orchestrator.store.bumpRevision();
+          return okJson(`Updated customization "${updated.title}" (${updated.filename}).`, {
+            id: updated.id,
+            title: updated.title,
+            category: updated.category,
+            status: updated.status,
+            when: updated.when,
+            tags: updated.tags,
+            allowModelExpand: updated.allowModelExpand,
+            updatedAt: updated.updatedAt,
+          });
+        }
+        const title = required(args.title, 'title', 'create');
+        const content = required(args.content, 'content', 'create');
+        const created = orchestrator.customizations.modelCreate({
+          id: args.id,
+          title,
+          category: args.category,
+          when: args.when,
+          tags: args.tags,
+          content,
+        });
+        orchestrator.store.bumpRevision();
+        return okJson(`Created optional customization "${created.title}" (${created.filename}).`, {
+          id: created.id,
+          title: created.title,
+          category: created.category,
+          status: created.status,
+          when: created.when,
+          tags: created.tags,
+          allowModelExpand: created.allowModelExpand,
+          updatedAt: created.updatedAt,
+        });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
   // =========================================================================
   // App-Only Tools (Global Command Center MCP App UI)
   // =========================================================================
@@ -2236,6 +2374,8 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           'compact',
           'sync',
           'refresh_quota',
+          'recheck_runtimes',
+          'set_debug_settings',
           'approve',
           'approve_session',
           'decline',
@@ -2248,6 +2388,8 @@ export function createAgyCodexSwarmsMcpServer(opts: {
         ]),
         worker: z.string().optional(),
         team: z.string().optional(),
+        runtime: z.enum(['all', 'codex', 'gemini']).optional(),
+        allow_native_subagents: z.boolean().optional(),
         overseer_mode: overseerMode.optional(),
         text: z.string().optional(),
         approval_id: z.string().optional(),
@@ -2303,6 +2445,19 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           })) as unknown as Record<string, unknown>;
         } else if (args.action === 'refresh_quota') {
           result = (await orchestrator.refreshQuota(true)) as unknown as Record<string, unknown>;
+        } else if (args.action === 'recheck_runtimes') {
+          result = (await orchestrator.recheckRuntimes({
+            runtime: args.runtime ?? 'all',
+            refreshQuota: true,
+          })) as unknown as Record<string, unknown>;
+        } else if (args.action === 'set_debug_settings') {
+          const settings = orchestrator.updateDebugSettings({
+            allowNativeSubagents: Boolean(args.allow_native_subagents),
+          });
+          result = {
+            settings,
+            diagnostics: orchestrator.getDebugDiagnostics(),
+          };
         } else if ((args.action === 'archive' || args.action === 'unarchive') && args.swarm_id) {
           result = orchestrator.archiveSwarm(
             args.swarm_id,
@@ -2567,6 +2722,110 @@ export function createAgyCodexSwarmsMcpServer(opts: {
           path: resolved.filePath,
           text: null,
         });
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ui_customizations',
+    {
+      title: 'UI User Customizations',
+      description: 'App-only CRUD manager for user-specific Markdown custom instruction sets in the Command Center Customization tab.',
+      inputSchema: {
+        action: z.enum(['list', 'read', 'save', 'delete', 'set_settings']),
+        id: z.string().optional(),
+        previous_id: z.string().optional(),
+        title: z.string().optional(),
+        category: z.string().optional(),
+        status: z.enum(['mandatory', 'optional', 'disabled']).optional(),
+        when: z.string().optional(),
+        tags: z.union([z.array(z.string()), z.string()]).optional(),
+        allow_model_expand: z.boolean().optional(),
+        content: z.string().optional(),
+        allow_model_create: z.boolean().optional(),
+        query: z.string().optional(),
+      },
+      _meta: APP_ONLY,
+    },
+    async (args) => {
+      try {
+        const store = orchestrator.customizations;
+        if (args.action === 'list') {
+          return okJson('ok', {
+            dir: store.dir,
+            settings: store.getSettings(),
+            items: store.list({ query: args.query }),
+          }, MAX_MCP_UI_RESPONSE_BYTES);
+        }
+        if (args.action === 'read') {
+          const id = required(args.id, 'id', 'read');
+          const doc = store.read(id);
+          return okJson('ok', {
+            dir: store.dir,
+            settings: store.getSettings(),
+            item: doc,
+          }, MAX_MCP_UI_RESPONSE_BYTES);
+        }
+        if (args.action === 'save') {
+          const doc = store.save({
+            id: args.id,
+            previousId: args.previous_id,
+            title: required(args.title, 'title', 'save'),
+            category: args.category,
+            status: args.status,
+            when: args.when,
+            tags: args.tags,
+            allowModelExpand: args.allow_model_expand,
+            content: args.content ?? '',
+          });
+          orchestrator.store.bumpRevision();
+          return okJson('ok', {
+            dir: store.dir,
+            settings: store.getSettings(),
+            item: doc,
+            items: store.list(),
+          }, MAX_MCP_UI_RESPONSE_BYTES);
+        }
+        if (args.action === 'delete') {
+          const id = required(args.id, 'id', 'delete');
+          const res = store.delete(id);
+          orchestrator.store.bumpRevision();
+          return okJson('ok', {
+            dir: store.dir,
+            settings: store.getSettings(),
+            deleted: res.deleted,
+            id: res.id,
+            items: store.list(),
+          }, MAX_MCP_UI_RESPONSE_BYTES);
+        }
+        const settings = store.updateSettings({
+          allowModelCreate: args.allow_model_create,
+        });
+        orchestrator.store.bumpRevision();
+        return okJson('ok', {
+          dir: store.dir,
+          settings,
+          items: store.list(),
+        }, MAX_MCP_UI_RESPONSE_BYTES);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  server.registerTool(
+    'ui_debug',
+    {
+      title: 'UI Debug & Runtime Diagnostics',
+      description: 'App-only runtime and server diagnostics for the Command Center Debug tab.',
+      inputSchema: {},
+      _meta: APP_ONLY,
+    },
+    async () => {
+      try {
+        return okJson('ok', orchestrator.getDebugDiagnostics() as unknown as Record<string, unknown>, MAX_MCP_UI_RESPONSE_BYTES);
       } catch (err) {
         return errResult(err);
       }

@@ -6,6 +6,11 @@ import {
 import type {
   BoardMemberState,
   BoardMessage,
+  CustomizationDocument,
+  CustomizationMeta,
+  CustomizationSettings,
+  CustomizationStatus,
+  DebugDiagnosticsSnapshot,
   QuotaWindowTelemetry,
   SwarmArtifact,
   SwarmGroup,
@@ -58,9 +63,20 @@ import {
   type UsagePaceRange,
   type UsageQuotaWindow,
 } from './usage-charts.js';
+import {
+  createInitialCustomizationState,
+  createInitialDebugState,
+  CUSTOMIZATION_TEMPLATES,
+  draftFromDocument,
+  renderCustomizationTabHtml,
+  renderDebugTabHtml,
+  slugifyUi,
+  type CustomizationEditorMode,
+  type CustomizationStatusFilter,
+} from './center-panels.js';
 
 type FilterMode = 'active' | 'all' | 'attention' | 'archived';
-type CenterView = 'cards' | 'graph' | 'usage';
+type CenterView = 'cards' | 'graph' | 'usage' | 'customization' | 'debug';
 type GraphLayout = 'map' | 'grid';
 type DrawerTab = 'board' | 'members' | 'reports' | 'graph' | 'worker';
 type MembersStatusFilter = 'all' | 'working' | 'attention' | 'high_ctx';
@@ -141,6 +157,7 @@ const state = {
   drawerWide: false,
   drawerTab: 'board' as DrawerTab,
   drawerChannelFilter: '',
+  drawerShowDeep: false,
   drawerLoadingEarlier: false,
   drawerMembersByGroup: true,
   drawerMembersShowKilled: false,
@@ -190,6 +207,8 @@ const state = {
   workerDetail: null as WorkerDetailPayload | null,
   usage: createInitialUsageState(),
   usageLastFetchedAt: 0,
+  custom: createInitialCustomizationState(),
+  debug: createInitialDebugState(),
   polling: false,
   pollStartedAt: 0,
   connected: false,
@@ -290,8 +309,44 @@ function fmtCtx(used: number, max: number | null): string {
   return used > 0 ? fmtK(used) : '0k';
 }
 
+function isDeepChannelId(id?: string | null): boolean {
+  return Boolean(id && id.startsWith('deep:'));
+}
+
 function channelStyle(id: string): string {
+  if (isDeepChannelId(id)) return 'pill-deep';
   return id === 'leads' ? 'pill-lead' : id === 'overseer' ? 'pill-overseer' : id === 'main' ? '' : 'pill-accent';
+}
+
+function orderMembersWithDeep(members: SwarmMember[]): Array<{ member: SwarmMember; nestedUnderParent: boolean }> {
+  const deepByParent = new Map<string, SwarmMember[]>();
+  const topLevel: SwarmMember[] = [];
+  for (const m of members) {
+    if (m.tier === 'deep_worker' && m.parent) {
+      const list = deepByParent.get(m.parent) ?? [];
+      list.push(m);
+      deepByParent.set(m.parent, list);
+    } else {
+      topLevel.push(m);
+    }
+  }
+  const placed = new Set<string>();
+  const out: Array<{ member: SwarmMember; nestedUnderParent: boolean }> = [];
+  for (const m of topLevel) {
+    out.push({ member: m, nestedUnderParent: false });
+    placed.add(m.name);
+    const kids = deepByParent.get(m.name);
+    if (kids) {
+      for (const kid of kids) {
+        out.push({ member: kid, nestedUnderParent: true });
+        placed.add(kid.name);
+      }
+    }
+  }
+  for (const m of members) {
+    if (!placed.has(m.name)) out.push({ member: m, nestedUnderParent: false });
+  }
+  return out;
 }
 
 function telemetryBadges(counts: Pick<SwarmSummaryItem, 'artifactCount' | 'pendingProposalCount' | 'activeLockCount'>): string {
@@ -444,8 +499,8 @@ function renderQuotaCardHtml(
 
 function renderQuotaPanel(snap: SwarmSnapshot): void {
   const panel = $('quota-panel');
-  if (state.centerView === 'usage') {
-    // Usage tab renders the full live concurrent quota section directly.
+  if (state.centerView === 'usage' || state.centerView === 'customization' || state.centerView === 'debug') {
+    // Non-fleet tabs keep the viewport clean.
     panel.classList.add('hidden');
     return;
   }
@@ -581,6 +636,300 @@ async function loadUsageAnalytics(refresh = false): Promise<void> {
     state.usage.error = state.usage.data ? 'Refresh failed. Showing previous data.' : 'Could not load usage data.';
   }
   if (state.centerView === 'usage') renderUsageView();
+}
+
+// ============================================================================
+// Customization & Debug Tabs (Data Fetching, Editor State & Native Confirm Dialog)
+// ============================================================================
+
+function confirmDialog(title: string, body: string, okLabel = 'Confirm'): Promise<boolean> {
+  const dialog = document.getElementById('confirm-dialog') as HTMLDialogElement | null;
+  if (!dialog || typeof dialog.showModal !== 'function') {
+    return Promise.resolve(window.confirm(`${title}\n\n${body}`));
+  }
+  $('confirm-dialog-title').textContent = title;
+  $('confirm-dialog-body').textContent = body;
+  $('confirm-dialog-ok').textContent = okLabel;
+  dialog.returnValue = '';
+  return new Promise<boolean>((resolveConfirm) => {
+    const onClose = () => {
+      dialog.removeEventListener('close', onClose);
+      const accepted = dialog.returnValue === 'confirm';
+      dialog.returnValue = '';
+      resolveConfirm(accepted);
+    };
+    dialog.addEventListener('close', onClose);
+    dialog.showModal();
+  });
+}
+
+function renderCustomizationView(): void {
+  const root = $('customization-view');
+  const activeEl = document.activeElement;
+  const preserveSearch =
+    activeEl instanceof HTMLInputElement && activeEl.id === 'cz-search'
+      ? { start: activeEl.selectionStart, end: activeEl.selectionEnd }
+      : null;
+  root.innerHTML = renderCustomizationTabHtml(state.custom);
+  if (preserveSearch) {
+    const searchEl = document.getElementById('cz-search') as HTMLInputElement | null;
+    if (searchEl) {
+      searchEl.focus();
+      if (preserveSearch.start !== null && preserveSearch.end !== null) {
+        searchEl.setSelectionRange(preserveSearch.start, preserveSearch.end);
+      }
+    }
+  }
+}
+
+function renderDebugView(): void {
+  $('debug-view').innerHTML = renderDebugTabHtml(state.debug);
+}
+
+async function loadCustomizations(autoSelect = true): Promise<void> {
+  if (!state.connected) {
+    const ok = await ensureConnected();
+    if (!ok) return;
+  }
+  state.custom.loading = true;
+  state.custom.error = null;
+  if (state.centerView === 'customization') renderCustomizationView();
+  const res = await callServer<{
+    dir: string;
+    settings: CustomizationSettings;
+    items: CustomizationMeta[];
+  }>('ui_customizations', { action: 'list' }, { silent: true });
+  state.custom.loading = false;
+  if (!res) {
+    state.custom.error = 'Could not load custom instruction sets.';
+    if (state.centerView === 'customization') renderCustomizationView();
+    return;
+  }
+  state.custom.loaded = true;
+  state.custom.dir = res.dir;
+  state.custom.settings = res.settings;
+  state.custom.items = res.items;
+  if (state.centerView === 'customization') renderCustomizationView();
+
+  if (autoSelect && !state.custom.draft && res.items.length > 0) {
+    await openCustomization(res.items[0].id, true);
+  }
+}
+
+async function openCustomization(id: string, skipConfirm = false): Promise<void> {
+  if (!skipConfirm && state.custom.dirty) {
+    const ok = await confirmDialog(
+      'Discard unsaved changes?',
+      'You have unsaved edits in the current instruction file. Switching files will discard them.',
+      'Discard',
+    );
+    if (!ok) return;
+  }
+  const res = await callServer<{
+    dir: string;
+    settings: CustomizationSettings;
+    item: CustomizationDocument;
+  }>('ui_customizations', { action: 'read', id });
+  if (!res?.item) return;
+  state.custom.dir = res.dir;
+  state.custom.settings = res.settings;
+  state.custom.selectedId = res.item.id;
+  state.custom.draft = draftFromDocument(res.item);
+  state.custom.dirty = false;
+  state.custom.error = null;
+  renderCustomizationView();
+}
+
+async function startNewCustomization(templateKey: 'role' | 'strategy' | 'blank'): Promise<void> {
+  if (state.custom.dirty) {
+    const ok = await confirmDialog(
+      'Discard unsaved changes?',
+      'You have unsaved edits in the current instruction file. Creating a new file will discard them.',
+      'Discard',
+    );
+    if (!ok) return;
+  }
+  const tpl = CUSTOMIZATION_TEMPLATES[templateKey];
+  state.custom.selectedId = null;
+  state.custom.editorMode = 'edit';
+  state.custom.dirty = true;
+  state.custom.error = null;
+  state.custom.draft = {
+    isNew: true,
+    previousId: null,
+    idTouched: false,
+    ...tpl,
+  };
+  renderCustomizationView();
+  const titleEl = document.getElementById('cz-title') as HTMLInputElement | null;
+  titleEl?.focus();
+}
+
+function syncCustomizationFieldAria(el: HTMLInputElement | HTMLTextAreaElement): void {
+  const invalid = !el.validity.valid;
+  el.setAttribute('aria-invalid', invalid ? 'true' : 'false');
+  const errId = el.dataset.error;
+  if (!errId) return;
+  const ids = (el.getAttribute('aria-describedby') || '')
+    .split(/\s+/)
+    .filter((id) => id && id !== errId);
+  if (invalid) ids.push(errId);
+  if (ids.length) el.setAttribute('aria-describedby', ids.join(' '));
+  else el.removeAttribute('aria-describedby');
+}
+
+async function saveCustomization(): Promise<void> {
+  const d = state.custom.draft;
+  if (!d || state.custom.saving) return;
+  const form = document.getElementById('cz-form') as HTMLFormElement | null;
+  if (form) {
+    // Auto-fill slug from title if still empty before validation
+    const idInput = form.querySelector<HTMLInputElement>('#cz-id');
+    if (!d.id.trim() && d.title.trim()) {
+      d.id = slugifyUi(d.title);
+      if (idInput) idInput.value = d.id;
+    }
+    const fields = Array.from(form.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input[required], input[pattern], textarea[required]'));
+    let firstInvalid: HTMLElement | null = null;
+    for (const f of fields) {
+      syncCustomizationFieldAria(f);
+      if (!f.validity.valid && !firstInvalid) firstInvalid = f;
+    }
+    if (firstInvalid) {
+      form.reportValidity();
+      firstInvalid.focus();
+      return;
+    }
+  }
+  const slug = d.id.trim() || slugifyUi(d.title);
+  if (!d.title.trim() || !slug) {
+    showToast('Title and valid file slug are required.');
+    return;
+  }
+
+  state.custom.saving = true;
+  state.custom.error = null;
+  renderCustomizationView();
+  const res = await callServer<{
+    dir: string;
+    settings: CustomizationSettings;
+    item: CustomizationDocument;
+    items: CustomizationMeta[];
+  }>('ui_customizations', {
+    action: 'save',
+    id: slug,
+    previous_id: d.previousId || undefined,
+    title: d.title.trim(),
+    category: d.category.trim() || 'custom',
+    status: d.status,
+    when: d.when.trim(),
+    tags: d.tagsText,
+    allow_model_expand: d.allowModelExpand,
+    content: d.content,
+  });
+  state.custom.saving = false;
+  if (!res?.item) {
+    renderCustomizationView();
+    return;
+  }
+  state.custom.dir = res.dir;
+  state.custom.settings = res.settings;
+  state.custom.items = res.items;
+  state.custom.selectedId = res.item.id;
+  state.custom.draft = draftFromDocument(res.item);
+  state.custom.dirty = false;
+  renderCustomizationView();
+  showToast(`Saved ${res.item.filename} (${res.item.status})`);
+}
+
+async function deleteCustomization(id: string): Promise<void> {
+  const existing = state.custom.items.find((i) => i.id === id);
+  const ok = await confirmDialog(
+    `Delete "${existing?.title || id}"?`,
+    `This permanently deletes ${id}.md from your local user customizations folder.`,
+    'Delete',
+  );
+  if (!ok) return;
+  const res = await callServer<{
+    dir: string;
+    settings: CustomizationSettings;
+    deleted: boolean;
+    items: CustomizationMeta[];
+  }>('ui_customizations', { action: 'delete', id });
+  if (!res) return;
+  state.custom.items = res.items;
+  state.custom.dirty = false;
+  if (res.items.length > 0) {
+    await openCustomization(res.items[0].id, true);
+  } else {
+    state.custom.selectedId = null;
+    state.custom.draft = null;
+    renderCustomizationView();
+  }
+  showToast(`Deleted ${id}.md`);
+}
+
+async function loadDebugDiagnostics(silent = false): Promise<void> {
+  if (!state.connected) {
+    const ok = await ensureConnected();
+    if (!ok) return;
+  }
+  state.debug.loading = true;
+  state.debug.error = null;
+  if (state.centerView === 'debug') renderDebugView();
+  const data = await callServer<DebugDiagnosticsSnapshot>('ui_debug', {}, { silent });
+  state.debug.loading = false;
+  if (data) {
+    state.debug.loaded = true;
+    state.debug.data = data;
+  } else {
+    state.debug.error = 'Could not load diagnostics.';
+  }
+  if (state.centerView === 'debug') renderDebugView();
+}
+
+async function recheckRuntimes(target: 'all' | 'codex' | 'gemini'): Promise<void> {
+  if (state.debug.rechecking) return;
+  state.debug.rechecking = target;
+  state.debug.error = null;
+  if (state.centerView === 'debug') renderDebugView();
+  const res = await callServer<{
+    result?: {
+      runtimes?: { codex?: { available?: boolean; version?: string | null }; gemini?: { available?: boolean; version?: string | null } };
+      diagnostics?: DebugDiagnosticsSnapshot;
+    };
+    snapshot?: SwarmSnapshot;
+  }>(
+    'ui_control',
+    {
+      swarm_id: state.drawerSwarmId || undefined,
+      action: 'recheck_runtimes',
+      runtime: target,
+      include_swarm: Boolean(state.drawerSwarmId),
+    },
+    { timeoutMs: 40_000 },
+  );
+  state.debug.rechecking = null;
+  if (res?.result?.diagnostics) {
+    state.debug.loaded = true;
+    state.debug.data = res.result.diagnostics;
+  }
+  if (res?.snapshot) {
+    applySnapshot(res.snapshot);
+  }
+  if (!res?.result?.diagnostics) {
+    await loadDebugDiagnostics(true);
+  } else if (state.centerView === 'debug') {
+    renderDebugView();
+  }
+  const agyInfo = res?.result?.runtimes?.gemini ?? state.snapshot?.runtimes?.gemini;
+  if (res) {
+    showToast(
+      agyInfo?.available
+        ? `Runtimes checked: agy ${agyInfo.version ?? ''} available`
+        : 'Runtimes checked: agy still not found (see probed candidates)',
+    );
+  }
 }
 
 function captureUsageFocusSelector(root: HTMLElement): string | null {
@@ -2772,9 +3121,17 @@ function renderAll(): void {
   }
   const gemini = snap.runtimes?.gemini;
   const geminiPill = $('gemini-pill');
-  geminiPill.className = gemini?.available ? 'pill pill-gemini' : 'pill hidden';
-  geminiPill.innerHTML = `${GEMINI_ICON_SVG} agy ${esc(gemini?.version ?? '')}`.trim();
-  geminiPill.title = gemini?.path ?? '';
+  if (gemini?.available) {
+    geminiPill.className = 'pill pill-gemini pill-clickable';
+    geminiPill.innerHTML = `${GEMINI_ICON_SVG} agy ${esc(gemini.version ?? '')}`.trim();
+    geminiPill.title = `${gemini.path ?? ''} (${gemini.source}) — Click to open Debug`;
+    geminiPill.dataset.centerView = 'debug';
+  } else {
+    geminiPill.className = 'pill pill-warn pill-clickable';
+    geminiPill.innerHTML = `${GEMINI_ICON_SVG} agy unavailable`;
+    geminiPill.title = `${gemini?.error || 'Antigravity CLI (agy) not found'} — Click to re-check in Debug tab`;
+    geminiPill.dataset.centerView = 'debug';
+  }
 
   const fleetDot = $('fleet-dot');
   fleetDot.className =
@@ -2800,7 +3157,8 @@ function renderAll(): void {
   $('kpi-total-swarms').textContent = String(nonArchived.length);
   $('kpi-fleet-tokens').textContent = fmtTokens(totalFleetTokens);
   $('kpi-approvals-card').classList.toggle('is-warn', snap.allApprovals.length > 0);
-  $('kpi-strip').classList.toggle('hidden', state.centerView === 'usage');
+  const isFleetOrGraph = state.centerView === 'cards' || state.centerView === 'graph';
+  $('kpi-strip').classList.toggle('hidden', !isFleetOrGraph);
 
   renderQuotaPanel(snap);
 
@@ -2815,7 +3173,7 @@ function renderAll(): void {
   });
   document.querySelectorAll<HTMLButtonElement>('[data-center-view]').forEach((btn) => {
     const active = btn.dataset.centerView === state.centerView;
-    btn.classList.toggle('active', active);
+    if (btn.classList.contains('pnav-btn')) btn.classList.toggle('active', active);
     if (btn.getAttribute('role') === 'tab') btn.setAttribute('aria-selected', String(active));
   });
   document.querySelectorAll<HTMLButtonElement>('[data-graph-layout]').forEach((btn) => {
@@ -2823,13 +3181,19 @@ function renderAll(): void {
   });
 
   const isUsage = state.centerView === 'usage';
+  const isCustomization = state.centerView === 'customization';
+  const isDebug = state.centerView === 'debug';
   const enteringUsage = isUsage && $('usage-view').classList.contains('hidden');
-  $('fleet-search').classList.toggle('hidden', isUsage);
-  $('fleet-filter-bar').classList.toggle('hidden', isUsage);
+  const enteringCustom = isCustomization && $('customization-view').classList.contains('hidden');
+  const enteringDebug = isDebug && $('debug-view').classList.contains('hidden');
+  $('fleet-search').classList.toggle('hidden', !isFleetOrGraph);
+  $('fleet-filter-bar').classList.toggle('hidden', !isFleetOrGraph);
   $('global-graph-bar').classList.toggle('hidden', state.centerView !== 'graph');
   $('fleet-list').classList.toggle('hidden', state.centerView !== 'cards');
   $('global-graph-view').classList.toggle('hidden', state.centerView !== 'graph');
   $('usage-view').classList.toggle('hidden', !isUsage);
+  $('customization-view').classList.toggle('hidden', !isCustomization);
+  $('debug-view').classList.toggle('hidden', !isDebug);
 
   // Global Approvals Inbox
   const apprBox = $('global-approvals');
@@ -2873,6 +3237,15 @@ function renderAll(): void {
     for (const r of gridGraphs.values()) r.graph.setVisible(false);
     // Fleet snapshots must not replace the chart while the user is inspecting it.
     if (enteringUsage) renderUsageView();
+  } else if (state.centerView === 'customization') {
+    fleetGraph?.setVisible(false);
+    for (const r of gridGraphs.values()) r.graph.setVisible(false);
+    // Never replace active editor DOM during background snapshot polls.
+    if (enteringCustom) renderCustomizationView();
+  } else if (state.centerView === 'debug') {
+    fleetGraph?.setVisible(false);
+    for (const r of gridGraphs.values()) r.graph.setVisible(false);
+    if (enteringDebug) renderDebugView();
   }
 
   if (state.drawerSwarmId) {
@@ -3166,22 +3539,48 @@ function renderDrawerBoard(
   groupMap: Map<string, SwarmGroup>,
   headerHtml: string,
 ): void {
-  const channels = swarm.channels ?? [];
+  const allChannels = swarm.channels ?? [];
+  const deepMsgCount = swarm.messages.filter((m) => isDeepChannelId(m.channel)).length;
+  const hasDeepChannels = allChannels.some((c) => isDeepChannelId(c.id)) || deepMsgCount > 0;
+  const channels = state.drawerShowDeep
+    ? allChannels
+    : allChannels.filter((c) => !isDeepChannelId(c.id));
+  if (!state.drawerShowDeep && isDeepChannelId(state.drawerChannelFilter)) {
+    state.drawerChannelFilter = '';
+  }
   if (channels.length < 2 || !channels.some((c) => c.id === state.drawerChannelFilter)) {
     state.drawerChannelFilter = '';
   }
   const selected = state.drawerChannelFilter;
-  const messages = swarm.messages.filter((m) => !selected || (m.channel || 'main') === selected);
+  const messages = swarm.messages.filter((m) => {
+    const ch = m.channel || 'main';
+    if (!state.drawerShowDeep && isDeepChannelId(ch) && selected !== ch) return false;
+    return !selected || ch === selected;
+  });
+  const deepToggleHtml = hasDeepChannels
+    ? `<label class="sw-switch" title="Show private deep-worker channel chatter (hidden by default)">
+        <input id="dr-show-deep" type="checkbox" role="switch" switch ${state.drawerShowDeep ? 'checked' : ''} />
+        <span class="sw-track" aria-hidden="true"></span>
+        <span>Deep chatter (${deepMsgCount})</span>
+      </label>`
+    : '';
   const tabs =
-    channels.length > 1
-      ? `<div class="channel-tabs" role="group" aria-label="Board channels">
-        <button class="pill" data-channel="" aria-pressed="${!selected}">All</button>
-        ${channels
-          .map(
-            (c) => `<button class="pill ${channelStyle(c.id)}" data-channel="${esc(c.id)}" title="${esc(c.label)}" aria-pressed="${selected === c.id}">#${esc(c.id)} <span>${c.count}</span></button>`,
-          )
-          .join('')}
-      </div>`
+    channels.length > 1 || hasDeepChannels
+      ? `<div class="channel-tabs-bar">
+          <div class="channel-tabs" role="group" aria-label="Board channels">
+            ${
+              channels.length > 1
+                ? `<button class="pill" data-channel="" aria-pressed="${!selected}">All</button>` +
+                  channels
+                    .map(
+                      (c) => `<button class="pill ${channelStyle(c.id)}" data-channel="${esc(c.id)}" title="${esc(c.label)}" aria-pressed="${selected === c.id}">#${esc(c.id)} <span>${c.count}</span></button>`,
+                    )
+                    .join('')
+                : ''
+            }
+          </div>
+          ${deepToggleHtml}
+        </div>`
       : '';
 
   const contracts = swarm.contracts ?? [];
@@ -3315,22 +3714,24 @@ function renderDrawerMembers(
     </div>
   `;
 
-  const renderCard = (m: SwarmMember): string => {
+  const renderCard = (m: SwarmMember, nestedUnderParent = false): string => {
     const rt = m.runtime === 'gemini' ? 'gemini' : 'codex';
     const isWorking = m.status === 'working' || m.status === 'starting';
     const isLead = m.tier === 'sub_orchestrator';
+    const isDeep = m.tier === 'deep_worker';
     const used = m.tokenUsage?.contextUsed ?? m.tokenUsage?.total ?? 0;
     const max = m.tokenUsage?.contextMax ?? null;
     const ratio = max && max > 0 ? Math.min(1, used / max) : 0;
-    const barCol = ratio >= 0.85 ? 'var(--err)' : ratio >= 0.7 ? 'var(--warn)' : rt === 'gemini' ? 'var(--violet)' : 'var(--accent)';
+    const barCol = ratio >= 0.85 ? 'var(--err)' : ratio >= 0.7 ? 'var(--warn)' : isDeep ? '#22d3ee' : rt === 'gemini' ? 'var(--violet)' : 'var(--accent)';
     return `
-      <div class="mc-card${isLead ? ' is-lead' : ''}${m.killed ? ' is-killed' : ''}">
+      <div class="mc-card${isLead ? ' is-lead' : ''}${isDeep ? ' is-deep' : ''}${nestedUnderParent ? ' is-nested' : ''}${m.killed ? ' is-killed' : ''}">
         <div class="mc-head">
           <div class="title-row" style="gap:5px;min-width:0;">
             <span class="status-dot ${dotClass(m.status)}"></span>
             <span class="rt-badge is-${rt}" style="padding:1px 5px;">${rt === 'gemini' ? GEMINI_ICON_SVG : CODEX_ICON_SVG}</span>
             <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">@${esc(m.name)}</strong>
-            ${isLead ? '<span class="pill pill-lead">lead</span>' : m.tier === 'overseer' ? '<span class="pill pill-overseer">overseer</span>' : ''}
+            ${isLead ? '<span class="pill pill-lead">lead</span>' : m.tier === 'overseer' ? '<span class="pill pill-overseer">overseer</span>' : isDeep ? '<span class="pill pill-deep">deep</span>' : ''}
+            ${isDeep && m.parent ? `<span class="muted mono text-xs" title="Private deep-worker of @${esc(m.parent)}">↳ @${esc(m.parent)}</span>` : ''}
           </div>
           <span class="muted text-xs mono">${esc(m.model.replace(/^gpt-/, ''))}</span>
         </div>
@@ -3357,13 +3758,14 @@ function renderDrawerMembers(
   if (filtered.length === 0) {
     gridHtml = '<div class="muted text-xs" style="padding:18px;text-align:center;">No workers match this filter.</div>';
   } else if (!state.drawerMembersByGroup || (swarm.groups ?? []).length === 0) {
-    gridHtml = `<div class="member-grid">${filtered.map(renderCard).join('')}</div>`;
+    gridHtml = `<div class="member-grid">${orderMembersWithDeep(filtered).map(({ member, nestedUnderParent }) => renderCard(member, nestedUnderParent)).join('')}</div>`;
   } else {
     const sections: string[] = [];
     const addSection = (key: string, label: string, color: string, members: SwarmMember[], slug?: string) => {
       if (members.length === 0) return;
       const collapsed = state.drawerCollapsedMemberGroups.has(key);
       const act = members.filter((m) => !m.killed && (m.status === 'working' || m.status === 'starting')).length;
+      const ordered = orderMembersWithDeep(members);
       sections.push(`
         <section class="team-section${collapsed ? ' is-collapsed' : ''}" style="--team:${esc(color)}">
           <button type="button" class="team-section-head" data-dm-toggle-grp="${esc(key)}">
@@ -3378,7 +3780,7 @@ function renderDrawerMembers(
               <span class="pill mono">${members.length}</span>
             </span>
           </button>
-          ${collapsed ? '' : `<div class="member-grid">${members.map(renderCard).join('')}</div>`}
+          ${collapsed ? '' : `<div class="member-grid">${ordered.map(({ member, nestedUnderParent }) => renderCard(member, nestedUnderParent)).join('')}</div>`}
         </section>
       `);
     };
@@ -4107,6 +4509,7 @@ function wireEvents(): void {
     stopDrawerReplay();
     drawerGraph?.setVisible(false);
     state.drawerSwarmId = null;
+    state.drawerShowDeep = false;
     state.workerDetail = null;
     state.drawerInspectorSig = '';
     state.drawerDetailSig = '';
@@ -4161,10 +4564,176 @@ function wireEvents(): void {
     }
   });
 
+  // Keyboard navigation for primary tablist (ArrowLeft / ArrowRight / Home / End)
+  const nav = document.querySelector<HTMLElement>('.primary-nav');
+  nav?.addEventListener('keydown', (ev) => {
+    const tabs = Array.from(nav.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const cur = document.activeElement instanceof HTMLButtonElement ? tabs.indexOf(document.activeElement) : -1;
+    if (cur < 0 || tabs.length === 0) return;
+    let next = -1;
+    if (ev.key === 'ArrowRight') next = (cur + 1) % tabs.length;
+    else if (ev.key === 'ArrowLeft') next = (cur - 1 + tabs.length) % tabs.length;
+    else if (ev.key === 'Home') next = 0;
+    else if (ev.key === 'End') next = tabs.length - 1;
+    if (next < 0) return;
+    ev.preventDefault();
+    const btn = tabs[next];
+    btn.focus();
+    btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    btn.click();
+  });
+
+  // Ctrl+S / Cmd+S saves active Customization draft
+  document.addEventListener('keydown', (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's' && state.centerView === 'customization' && state.custom.draft) {
+      ev.preventDefault();
+      void saveCustomization();
+    }
+  });
+
+  // Customization editor in-place input updates (avoids losing focus / cursor position)
+  document.addEventListener('input', (ev) => {
+    const t = ev.target as HTMLElement | null;
+    if (!t) return;
+    if (t.id === 'cz-search') {
+      state.custom.search = (t as HTMLInputElement).value;
+      renderCustomizationView();
+      return;
+    }
+    const d = state.custom.draft;
+    if (!d) return;
+    if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) {
+      if (t.id === 'cz-title') {
+        d.title = t.value;
+        if (!d.idTouched) {
+          d.id = slugifyUi(t.value);
+          const slugEl = document.getElementById('cz-id') as HTMLInputElement | null;
+          if (slugEl) slugEl.value = d.id;
+        }
+        state.custom.dirty = true;
+      } else if (t.id === 'cz-id') {
+        d.id = t.value;
+        d.idTouched = true;
+        state.custom.dirty = true;
+      } else if (t.id === 'cz-category') {
+        d.category = t.value;
+        state.custom.dirty = true;
+      } else if (t.id === 'cz-tags') {
+        d.tagsText = t.value;
+        state.custom.dirty = true;
+      } else if (t.id === 'cz-when') {
+        d.when = t.value;
+        state.custom.dirty = true;
+      } else if (t.id === 'cz-content') {
+        d.content = t.value;
+        state.custom.dirty = true;
+      } else {
+        return;
+      }
+      if (t.hasAttribute('aria-invalid') && t.getAttribute('aria-invalid') === 'true') {
+        syncCustomizationFieldAria(t);
+      }
+      const heading = document.getElementById('cz-editor-heading');
+      if (heading && t.id === 'cz-title') {
+        heading.textContent = d.title.trim() || (d.isNew ? 'New Instruction Set' : d.id);
+      }
+      const headLeft = heading?.parentElement;
+      if (headLeft) {
+        const fileEl = headLeft.querySelector<HTMLElement>('.mono');
+        if (fileEl) fileEl.textContent = `${d.id.trim() || slugifyUi(d.title) || 'untitled'}.md`;
+        if (!headLeft.querySelector('.pill-warn')) {
+          const badge = document.createElement('span');
+          badge.className = 'pill pill-warn';
+          badge.textContent = 'Unsaved';
+          headLeft.appendChild(badge);
+        }
+      }
+    }
+  });
+
+  document.addEventListener(
+    'blur',
+    (ev) => {
+      const t = ev.target;
+      if (t instanceof HTMLInputElement && (t.id === 'cz-title' || t.id === 'cz-id')) {
+        syncCustomizationFieldAria(t);
+      }
+    },
+    true,
+  );
+
+  document.addEventListener('submit', (ev) => {
+    const form = ev.target;
+    if (form instanceof HTMLFormElement && form.id === 'cz-form') {
+      ev.preventDefault();
+      void saveCustomization();
+    }
+  });
+
   // Delegated change events for dynamically rendered selects/switches
   document.addEventListener('change', (ev) => {
     const t = ev.target as HTMLElement | null;
     if (!t) return;
+    if (t.id === 'dbg-allow-native-subagents' && t instanceof HTMLInputElement) {
+      const checked = t.checked;
+      void callServer<{
+        result?: { settings?: { allowNativeSubagents: boolean }; diagnostics?: DebugDiagnosticsSnapshot };
+        snapshot?: SwarmSnapshot;
+      }>('ui_control', {
+        swarm_id: state.drawerSwarmId || undefined,
+        action: 'set_debug_settings',
+        allow_native_subagents: checked,
+        include_swarm: Boolean(state.drawerSwarmId),
+      }).then((res) => {
+        if (res?.result?.diagnostics) {
+          state.debug.loaded = true;
+          state.debug.data = res.result.diagnostics;
+        }
+        if (res?.snapshot) applySnapshot(res.snapshot);
+        renderDebugView();
+        showToast(
+          checked
+            ? 'Codex native multi-agent subagents enabled for future threads'
+            : 'Codex native multi-agent disabled (using tracked deep-workers)',
+        );
+      });
+      return;
+    }
+    if (t.id === 'dr-show-deep' && t instanceof HTMLInputElement) {
+      state.drawerShowDeep = t.checked;
+      if (!t.checked && isDeepChannelId(state.drawerChannelFilter)) {
+        state.drawerChannelFilter = '';
+      }
+      renderDrawer();
+      return;
+    }
+    if (t.id === 'cz-allow-create' && t instanceof HTMLInputElement) {
+      const checked = t.checked;
+      void callServer<{ settings: CustomizationSettings; items: CustomizationMeta[] }>('ui_customizations', {
+        action: 'set_settings',
+        allow_model_create: checked,
+      }).then((res) => {
+        if (res?.settings) {
+          state.custom.settings = res.settings;
+          state.custom.items = res.items;
+          showToast(checked ? 'Orchestrators can now create optional .md files' : 'Model file creation disabled');
+        }
+        renderCustomizationView();
+      });
+      return;
+    }
+    if (t.id === 'cz-allow-expand' && t instanceof HTMLInputElement && state.custom.draft) {
+      state.custom.draft.allowModelExpand = t.checked;
+      state.custom.dirty = true;
+      renderCustomizationView();
+      return;
+    }
+    if (t instanceof HTMLInputElement && t.name === 'status' && t.closest('#cz-form') && state.custom.draft) {
+      state.custom.draft.status = t.value as CustomizationStatus;
+      state.custom.dirty = true;
+      renderCustomizationView();
+      return;
+    }
     if (t.id === 'dm-by-group') {
       state.drawerMembersByGroup = (t as HTMLInputElement).checked;
       renderDrawer();
@@ -4289,6 +4858,63 @@ function wireEvents(): void {
       renderUsageView();
       return;
     }
+    // Customization tab actions
+    const czNew = target.closest<HTMLElement>('[data-cz-new]');
+    if (czNew?.dataset.czNew) {
+      await startNewCustomization(czNew.dataset.czNew as 'role' | 'strategy' | 'blank');
+      return;
+    }
+    const czSelect = target.closest<HTMLElement>('[data-cz-select]');
+    if (czSelect?.dataset.czSelect) {
+      await openCustomization(czSelect.dataset.czSelect);
+      return;
+    }
+    const czStatusFilter = target.closest<HTMLElement>('[data-cz-status-filter]');
+    if (czStatusFilter?.dataset.czStatusFilter) {
+      state.custom.statusFilter = czStatusFilter.dataset.czStatusFilter as CustomizationStatusFilter;
+      renderCustomizationView();
+      return;
+    }
+    const czMode = target.closest<HTMLElement>('[data-cz-mode]');
+    if (czMode?.dataset.czMode) {
+      state.custom.editorMode = czMode.dataset.czMode as CustomizationEditorMode;
+      renderCustomizationView();
+      return;
+    }
+    if (target.closest('[data-cz-duplicate]') && state.custom.draft) {
+      const src = state.custom.draft;
+      state.custom.selectedId = null;
+      state.custom.draft = {
+        ...src,
+        isNew: true,
+        previousId: null,
+        id: `${src.id}-copy`.slice(0, 64),
+        idTouched: true,
+        title: `${src.title} (Copy)`.slice(0, 160),
+      };
+      state.custom.dirty = true;
+      state.custom.editorMode = 'edit';
+      renderCustomizationView();
+      return;
+    }
+    const czDel = target.closest<HTMLElement>('[data-cz-delete]');
+    if (czDel?.dataset.czDelete) {
+      await deleteCustomization(czDel.dataset.czDelete);
+      return;
+    }
+
+    // Debug tab actions
+    const dbgRecheck = target.closest<HTMLElement>('[data-dbg-recheck]');
+    if (dbgRecheck?.dataset.dbgRecheck) {
+      await recheckRuntimes(dbgRecheck.dataset.dbgRecheck as 'all' | 'codex' | 'gemini');
+      return;
+    }
+    if (target.closest('[data-dbg-refresh]')) {
+      await loadDebugDiagnostics(false);
+      showToast('Diagnostics reloaded');
+      return;
+    }
+
     // Center view switch
     const viewBtn = target.closest<HTMLElement>('[data-center-view]');
     if (viewBtn?.dataset.centerView) {
@@ -4300,6 +4926,12 @@ function wireEvents(): void {
       renderAll();
       if (state.centerView === 'usage' && (!state.usage.data || Date.now() - state.usageLastFetchedAt >= 15_000)) {
         void loadUsageAnalytics(false);
+      }
+      if (state.centerView === 'customization' && !state.custom.loading) {
+        void loadCustomizations(!state.custom.draft);
+      }
+      if (state.centerView === 'debug' && !state.debug.loading) {
+        void loadDebugDiagnostics(true);
       }
       if (state.centerView === 'graph' && state.graphLayout === 'map') {
         window.requestAnimationFrame(() => {
@@ -4329,6 +4961,7 @@ function wireEvents(): void {
         action: 'refresh_quota',
       });
       if (res?.snapshot) applySnapshot(res.snapshot);
+      if (state.centerView === 'debug') await loadDebugDiagnostics(true);
       if (res) showToast('Quotas refreshed');
       return;
     }
@@ -4394,7 +5027,7 @@ function wireEvents(): void {
 
     const copyPathBtn = target.closest<HTMLElement>('[data-copy-path]');
     if (copyPathBtn?.dataset.copyPath) {
-      await copyText(copyPathBtn.dataset.copyPath, 'artifact path');
+      await copyText(copyPathBtn.dataset.copyPath, 'path');
       return;
     }
 
@@ -4619,6 +5252,9 @@ function wireEvents(): void {
       if (Number.isFinite(seqNum)) {
         stopDrawerReplay();
         const targetMsg = state.snapshot?.swarm?.messages.find((m) => m.seq === seqNum);
+        if (targetMsg && isDeepChannelId(targetMsg.channel)) {
+          state.drawerShowDeep = true;
+        }
         if (targetMsg && state.drawerChannelFilter && (targetMsg.channel || 'main') !== state.drawerChannelFilter) {
           state.drawerChannelFilter = '';
         }

@@ -86,7 +86,25 @@ export const DEFAULT_HIERARCHY_POLICY: HierarchyPolicy = {
   mergeStrategy: 'team_branch',
 };
 
-type ChannelMember = Pick<SwarmMember, 'name' | 'role' | 'group' | 'tier'>;
+type ChannelMember = Pick<SwarmMember, 'name' | 'role' | 'group' | 'tier' | 'parent'>;
+
+const DEEP_CHANNEL_RE = /^deep:([a-z0-9][a-z0-9_-]{0,23})$/;
+
+export function deepChannelForParent(parentName: string): string {
+  const clean = parentName.trim().toLowerCase().replace(/^@/, '');
+  if (!GROUP_ID_RE.test(clean)) throw new Error(`Invalid deep-channel parent "${parentName}".`);
+  return `deep:${clean}`;
+}
+
+export function deepChannelOwner(ch?: string | null): string | null {
+  if (!ch) return null;
+  const m = DEEP_CHANNEL_RE.exec(ch.trim().toLowerCase().replace(/^#/, ''));
+  return m ? m[1] : null;
+}
+
+export function isDeepChannel(ch?: string | null): boolean {
+  return deepChannelOwner(ch) !== null;
+}
 
 const SAVE_DEBOUNCE_MS = 200;
 const MAX_EVENTS_IN_RAM = 300;
@@ -168,11 +186,13 @@ export function normalizeChannelId(raw?: string | null): string | undefined {
   const ch = raw?.trim().toLowerCase().replace(/^#/, '');
   if (!ch || ch === 'main') return undefined;
   if (ch === 'leads' || ch === 'overseer') return ch;
+  const deepOwner = deepChannelOwner(ch);
+  if (deepOwner) return `deep:${deepOwner}`;
   return normalizeGroupId(ch.replace(/^team:/, ''));
 }
 
 export function isReservedChannel(ch?: string | null): boolean {
-  return ch === 'main' || ch === 'leads' || ch === 'overseer';
+  return ch === 'main' || ch === 'leads' || ch === 'overseer' || isDeepChannel(ch);
 }
 
 export function canMemberReadChannel(
@@ -184,6 +204,14 @@ export function canMemberReadChannel(
 }
 
 function canReadNormalizedChannel(ch: string, member: ChannelMember, hierarchical: boolean): boolean {
+  const deepOwner = deepChannelOwner(ch);
+  if (member.tier === 'deep_worker') {
+    const parent = member.parent?.trim().toLowerCase();
+    return Boolean(deepOwner && parent && deepOwner === parent);
+  }
+  if (deepOwner) {
+    return member.name.toLowerCase() === deepOwner || isOverseerOrObserver(member);
+  }
   if (isOverseerOrObserver(member)) return true;
   if (ch === 'overseer') return false;
   if (ch === 'leads') return member.tier === 'sub_orchestrator';
@@ -197,10 +225,17 @@ export function canMemberPostChannel(
   hierarchical: boolean,
 ): boolean {
   const ch = normalizeChannelId(channel) ?? 'main';
+  const deepOwner = deepChannelOwner(ch);
+  if (member.tier === 'deep_worker') {
+    const parent = member.parent?.trim().toLowerCase();
+    return Boolean(deepOwner && parent && deepOwner === parent);
+  }
   if (member.tier === 'overseer') {
     const mode = member.overseerMode ?? 'read_only';
+    if (deepOwner) return mode === 'active';
     return ch === 'overseer' || mode === 'active' || (mode === 'advisory' && ch === 'leads');
   }
+  if (deepOwner) return member.name.toLowerCase() === deepOwner;
   if (ch === 'overseer') return false;
   if (ch === 'leads') return member.tier === 'sub_orchestrator';
   if (ch === 'main') return !hierarchical || (!member.group && getMemberTier(member) === 'worker');
@@ -212,8 +247,16 @@ export function isMessageVisibleToMember(
   member: ChannelMember,
   hierarchical = false,
 ): boolean {
-  if (msg.agent === member.name) return true;
   const ch = normalizeChannelId(msg.channel) ?? 'main';
+  const deepOwner = deepChannelOwner(ch);
+  if (member.tier === 'deep_worker') {
+    const parent = member.parent?.trim().toLowerCase();
+    return Boolean(deepOwner && parent && deepOwner === parent);
+  }
+  if (deepOwner) {
+    return member.name.toLowerCase() === deepOwner || isOverseerOrObserver(member);
+  }
+  if (msg.agent === member.name) return true;
   if (canReadNormalizedChannel(ch, member, hierarchical)) return true;
   // Mentions and broadcasts never grant access to private channels.
   if (ch === 'leads' || ch === 'overseer' || (hierarchical && ch !== 'main')) return false;
@@ -1386,8 +1429,26 @@ export class BoardStore {
     add('leads', 'leads');
     add('overseer', 'overseer');
     const teamIds = new Set([...Object.keys(meta.groups), ...counts.keys()]);
+    const deepChannels: Array<{ id: string; owner: string; count: number }> = [];
     for (const id of teamIds) {
-      if (!isReservedChannel(id)) add(id, 'team', meta.groups[id]?.color);
+      const owner = deepChannelOwner(id);
+      if (owner) {
+        deepChannels.push({ id, owner, count: counts.get(id) ?? 0 });
+      } else if (!isReservedChannel(id)) {
+        add(id, 'team', meta.groups[id]?.color);
+      }
+    }
+    for (const m of Object.values(meta.members)) {
+      if (m.tier === 'deep_worker' && m.parent && !m.killed) {
+        const cid = deepChannelForParent(m.parent);
+        if (!deepChannels.some((d) => d.id === cid)) {
+          deepChannels.push({ id: cid, owner: m.parent.toLowerCase(), count: counts.get(cid) ?? 0 });
+        }
+      }
+    }
+    deepChannels.sort((a, b) => a.owner.localeCompare(b.owner));
+    for (const dc of deepChannels) {
+      channels.push({ id: dc.id, label: `deep:@${dc.owner}`, kind: 'deep', count: dc.count });
     }
     if (hierarchical) add('main', 'main');
     return channels;

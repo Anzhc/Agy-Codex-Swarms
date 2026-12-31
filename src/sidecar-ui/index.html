@@ -60,6 +60,11 @@
         <section id="view-board" class="view hidden">
           <div class="toolbar">
             <input id="board-search" class="input input-sm" type="search" aria-label="Filter board posts" placeholder="Filter by text, worker, or group…" />
+            <label id="board-show-deep-wrap" class="sw-switch hidden" title="Show private deep-worker channel chatter (hidden by default)">
+              <input id="board-show-deep" type="checkbox" role="switch" switch />
+              <span class="sw-track" aria-hidden="true"></span>
+              <span id="board-show-deep-label">Deep</span>
+            </label>
             <label class="sw-switch">
               <input id="board-follow" type="checkbox" checked />
               <span class="sw-track" aria-hidden="true"></span>

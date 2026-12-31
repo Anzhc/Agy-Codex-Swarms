@@ -577,6 +577,8 @@ export function buildSummarySwarmNeuralInput(opts: {
   for (const tm of teams) {
     if (!tm.collapsed) continue;
     const orbId = `#${tm.id}`;
+    const members = visible.filter((w) => w.group === tm.id);
+    const allKilled = members.length > 0 ? members.every((w) => w.killed) : tm.pastCount > 0;
     nodes.push({
       id: orbId,
       name: tm.id,
@@ -586,7 +588,7 @@ export function buildSummarySwarmNeuralInput(opts: {
       parent: 'coordinator',
       teamId: tm.id,
       teamColor: tm.color,
-      status: tm.approvalCount > 0 ? 'needs_approval' : tm.workingCount > 0 ? 'working' : tm.errorCount > 0 ? 'errored' : 'waiting',
+      status: allKilled ? 'killed' : tm.approvalCount > 0 ? 'needs_approval' : tm.workingCount > 0 ? 'working' : tm.errorCount > 0 ? 'errored' : 'waiting',
       model: '',
       effort: '',
       focus: tm.description || tm.label,
@@ -598,7 +600,7 @@ export function buildSummarySwarmNeuralInput(opts: {
       contextMax: null,
       totalTokens: 0,
       presentAtStep: true,
-      killed: false,
+      killed: allKilled,
       isActiveSender: false,
       isActiveTarget: false,
       isActiveGroupTarget: false,
@@ -991,6 +993,7 @@ export function buildDrawerSwarmNeuralInput(opts: {
     if (!tm.collapsed) continue;
     const orbId = `#${tm.id}`;
     const members = teamMembersById.get(tm.id) ?? [];
+    const allKilled = members.length > 0 ? members.every((m) => m.killed) : tm.pastCount > 0;
     nodes.push({
       id: orbId,
       name: tm.id,
@@ -1000,7 +1003,7 @@ export function buildDrawerSwarmNeuralInput(opts: {
       parent: 'coordinator',
       teamId: tm.id,
       teamColor: tm.color,
-      status: tm.approvalCount > 0 ? 'needs_approval' : tm.workingCount > 0 ? 'working' : tm.errorCount > 0 ? 'errored' : 'waiting',
+      status: allKilled ? 'killed' : tm.approvalCount > 0 ? 'needs_approval' : tm.workingCount > 0 ? 'working' : tm.errorCount > 0 ? 'errored' : 'waiting',
       model: '',
       effort: '',
       focus: tm.description || tm.label,
@@ -1012,7 +1015,7 @@ export function buildDrawerSwarmNeuralInput(opts: {
       contextMax: null,
       totalTokens: 0,
       presentAtStep: true,
-      killed: false,
+      killed: allKilled,
       isActiveSender: members.some((m) => m.name === activeSender),
       isActiveTarget: members.some((m) => activeDirectTargets.has(m.name) || activeGroupTargets.has(m.name)) || tm.targetedNow,
       isActiveGroupTarget: tm.targetedNow,
@@ -1114,7 +1117,7 @@ export function buildDrawerSwarmNeuralInput(opts: {
   }
 
   for (const m of visible) {
-    if (m.tier === 'overseer' || (m.group && teamById.has(m.group))) continue;
+    if (m.tier === 'overseer' || m.tier === 'deep_worker' || (m.group && teamById.has(m.group))) continue;
     if (!m.focus && !m.role) continue;
     const soloId = `task:worker:${m.name}`;
     tasks.push({

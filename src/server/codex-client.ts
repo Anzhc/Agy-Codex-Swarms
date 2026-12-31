@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
-import { locateCodexBinary } from './codex-locator.js';
+import { getCodexProbeDiagnostics, locateCodexBinary } from './codex-locator.js';
 import type { CodexBinaryInfo, CodexModelInfo, RuntimeBinaryInfo } from './types.js';
 import { workerEnv, type RuntimeForkOrResumeOptions, type RuntimeImageInput, type WorkerRuntimeAdapter } from './runtime-adapter.js';
 
@@ -399,8 +399,13 @@ export class CodexAppServerClient extends EventEmitter {
     approvalPolicy?: 'never' | 'on-request' | 'untrusted';
     approvalsReviewer?: 'user' | 'auto_review';
     excludeTurns?: boolean;
+    config?: Record<string, unknown>;
   }): Promise<{ threadId: string }> {
-    const { swarmId: _swarmId, ...rpcParams } = params;
+    const rpcParams: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (k === 'swarmId' || v === undefined) continue;
+      rpcParams[k] = v;
+    }
     const res = await this.call<Record<string, unknown>>('thread/fork', rpcParams, 60000);
     const thread = res.thread as { id?: string } | undefined;
     if (!thread?.id) {
@@ -419,8 +424,13 @@ export class CodexAppServerClient extends EventEmitter {
     approvalPolicy?: 'never' | 'on-request' | 'untrusted';
     approvalsReviewer?: 'user' | 'auto_review';
     excludeTurns?: boolean;
+    config?: Record<string, unknown>;
   }): Promise<{ threadId: string }> {
-    const { swarmId: _swarmId, ...rpcParams } = params;
+    const rpcParams: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (k === 'swarmId' || v === undefined) continue;
+      rpcParams[k] = v;
+    }
     const res = await this.call<Record<string, unknown>>('thread/resume', rpcParams, 60000);
     const thread = res.thread as { id?: string } | undefined;
     return { threadId: thread?.id ?? params.threadId };
@@ -781,9 +791,16 @@ export class CodexAppServerPool extends EventEmitter {
     return null;
   }
 
-  getRuntimeBinaryInfo(): RuntimeBinaryInfo {
+  getRuntimeBinaryInfo(forceRefresh = false): RuntimeBinaryInfo {
     try {
-      return { runtime: 'codex', available: true, ...(this.getBinaryInfo() ?? locateCodexBinary()) };
+      const info = forceRefresh ? locateCodexBinary(true) : (this.getBinaryInfo() ?? locateCodexBinary());
+      if (forceRefresh) this.binaryInfo = info;
+      return {
+        runtime: 'codex',
+        available: true,
+        ...info,
+        checkedAt: getCodexProbeDiagnostics().checkedAt,
+      };
     } catch (err) {
       return {
         runtime: 'codex',
@@ -792,8 +809,13 @@ export class CodexAppServerPool extends EventEmitter {
         version: null,
         source: 'not-found',
         error: (err as Error).message,
+        checkedAt: getCodexProbeDiagnostics().checkedAt,
       };
     }
+  }
+
+  getProbeDiagnostics() {
+    return getCodexProbeDiagnostics().candidates;
   }
 
   isConnected(): boolean {

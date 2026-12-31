@@ -1,15 +1,16 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync, lstatSync, readFileSync, statSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, realpathSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod/v4';
 import {
-  BoardStore, DEFAULT_HIERARCHY_POLICY, canMemberPostChannel, getMemberDepth, getMemberTier,
-  isMessageVisibleToMember, isOverseerOrObserver, isSwarmHierarchical, normalizeChannelId,
-  normalizeGroupId, parseMentions, inferMimeType,
+  BoardStore, DEFAULT_HIERARCHY_POLICY, canMemberPostChannel, deepChannelForParent, deepChannelOwner,
+  getMemberDepth, getMemberTier, isDeepChannel, isMessageVisibleToMember, isOverseerOrObserver,
+  isSwarmHierarchical, normalizeChannelId, normalizeGroupId, parseMentions, inferMimeType,
 } from './board-store.js';
+import { atomicTempPath } from './data-paths.js';
 import { ResourceLockManager } from './resource-locks.js';
 import { assertNoUnknownKeys } from './schema-strict.js';
 import { AgyCliClient } from './agy-client.js';
@@ -29,9 +30,10 @@ import {
 } from './codex-client.js';
 import { QuotaTracker, type DialogueActivityCheck } from './quota-tracker.js';
 import { UsageAnalyticsStore } from './usage-analytics.js';
+import { CustomizationStore } from './customizations.js';
 import type {
   ApprovalMode,
-  BoardAttachment, CompletionGate, OwnershipMode, ServiceTier, ShareDepsMode, SplitProposal, SplitProposalSlice,
+  BoardAttachment, CompletionGate, DebugDiagnosticsSnapshot, DebugRuntimeSettings, OwnershipMode, ServiceTier, ShareDepsMode, SplitProposal, SplitProposalSlice,
   BoardMessage,
   HierarchyPolicy,
   MachineDialogueStatus,
@@ -112,6 +114,15 @@ const RESERVED_NAMES = new Set(['all', 'coordinator', 'user', 'system']);
 const QUOTA_RE = /RESOURCE_EXHAUSTED|rate.?limit|quota|\b429\b|capacity|too many requests|insufficient_quota/i;
 const STUCK_MS = 10 * 60 * 1000;
 const HIGH_CONTEXT_RATIO = 0.78;
+export const MAX_DEEP_WORKERS_PER_PARENT = 4;
+const DEEP_ELIGIBLE_EFFORTS = new Set(['max', 'ultra', 'persistent']);
+
+export function canSpawnDeepWorkers(member: Pick<SwarmMember, 'runtime' | 'tier' | 'effort'>): boolean {
+  const runtime = member.runtime ?? 'codex';
+  const tier = getMemberTier(member);
+  const effort = (member.effort ?? '').trim().toLowerCase();
+  return runtime === 'codex' && (tier === 'worker' || tier === 'sub_orchestrator') && DEEP_ELIGIBLE_EFFORTS.has(effort);
+}
 
 export interface SpawnWorkerOptions {
   swarmId?: string;
@@ -158,6 +169,7 @@ export interface WaitOptions {
   timeoutSeconds?: number;
   maxTimeoutSeconds?: number;
   includeKilled?: boolean;
+  includeDeep?: boolean;
   leadsOnly?: boolean;
   signal?: AbortSignal;
 }
@@ -396,27 +408,113 @@ const teamWorktree = z.object({
   mode: z.enum(['merge', 'rebase']).optional(), squash: z.boolean().optional(),
   force_delete_branch: z.boolean().optional(),
 });
+const teamCustomizations = z.object({
+  action: z.enum(['list', 'read', 'expand', 'create']),
+  id: textField.optional(),
+  query: textField.optional(),
+  category: textField.optional(),
+  status: z.enum(['mandatory', 'optional', 'all']).optional(),
+  title: textField.optional(),
+  when: z.string().optional(),
+  tags: z.array(textField).optional(),
+  mode: z.enum(['append', 'replace']).optional(),
+  content: z.string().optional(),
+});
+const deepSpawnChild = z.object({
+  name: textField.describe('Short lowercase roster name for this deep-worker.'),
+  brief: textField.describe('Clear assignment brief for this deep-worker.'),
+  focus: z.string().optional(),
+  role: z.string().optional(),
+  model: textField.optional().describe('Codex model (default: parent model).'),
+  effort: z.string().optional().describe('Reasoning effort (default: "xhigh"; any supported Codex effort including "ultra" is allowed).'),
+  workspace: z.enum(['inherit', 'worktree']).optional().describe('Default "inherit" (read-only in parent cwd, seeing live parent edits). Use "worktree" for isolated write-capable helpers.'),
+  sandbox: z.enum(['read-only', 'workspace-write']).optional().describe('Default "read-only" for inherit, "workspace-write" for worktree. danger-full-access is never allowed.'),
+  owned_files: z.array(textField).optional().describe('Optional owned file globs (defaults to parent owned_files in worktree mode).'),
+  fork_context: z.boolean().optional().describe('If true, forks from your live Codex thread to inherit your warm cached context (default false).'),
+  wake_mode: wakeMode,
+  contracts: z.array(textField).optional(),
+});
+const deepControl = z.object({
+  action: z.enum(['steer', 'interrupt', 'kill', 'set_model', 'compact', 'recycle', 'set_wake_mode']),
+  worker: textField,
+  text: textField.optional(),
+  model: textField.optional(),
+  effort: z.string().optional(),
+  wake_mode: wakeMode,
+  reset_worktree: z.boolean().optional(),
+  compact: z.boolean().optional(),
+  focus: z.string().optional(),
+  owned_files: z.array(textField).optional(),
+  remove_worktree: z.boolean().optional(),
+  force_delete_branch: z.boolean().optional(),
+});
+const deepWorktree = z.object({
+  action: z.enum(['diff', 'sync', 'pull_into_parent', 'sync_from_worker', 'cleanup']),
+  worker: textField,
+  from_worker: textField.optional(),
+  files: z.array(textField).optional(),
+  force: z.boolean().optional(),
+  preserve_uncommitted: z.boolean().optional(),
+  mode: z.enum(['merge', 'rebase']).optional(),
+  force_delete_branch: z.boolean().optional(),
+});
+const deepPost = z.object({
+  text: textField,
+  attachments,
+  deliver: z.enum(['steer', 'after_turn']).optional(),
+});
 
 function tool(name: string, description: string, schema: z.ZodObject): DynamicToolDefinition {
   const { $schema, ...inputSchema } = z.toJSONSchema(schema);
   return { name, description, type: 'function', inputSchema };
 }
 
+function buildDeepParentTools(): DynamicToolDefinition[] {
+  return [
+    tool(
+      'deep_spawn_worker',
+      `Spawn a private Codex deep-worker (up to ${MAX_DEEP_WORKERS_PER_PARENT} concurrent, counted in swarm maxTotalWorkers) in your private deep channel. Defaults to read-only in your working directory (seeing your live edits); pass workspace="worktree" for isolated write-capable helpers, or fork_context=true to reuse your warm cached context.`,
+      deepSpawnChild,
+    ),
+    tool('deep_control', 'Control one of your direct deep-workers (steer, interrupt, kill, set_model, compact, recycle, set_wake_mode).', deepControl),
+    tool(
+      'deep_worktree',
+      'Inspect or integrate a direct deep-worker worktree (diff, sync, pull_into_parent, sync_from_worker, cleanup). Use pull_into_parent to copy approved edits from a worktree deep-worker into your own worktree.',
+      deepWorktree,
+    ),
+    tool('deep_post', 'Post a private message to your deep-workers in your private deep channel (hidden from #main and teammates).', deepPost),
+    tool('deep_read', 'Read recent posts in your private deep channel with your deep-workers.', z.object({ ...page, ...readOptions })),
+    tool('deep_status', 'List your deep-workers, their status/activity, and remaining deep-worker slots.', z.object({})),
+  ];
+}
+
 function buildToolsForMember(member: SwarmMember, hierarchical: boolean): DynamicToolDefinition[] {
-  const common = [
+  const baseCommon = [
     tool('swarm_lock', 'Acquire (default), release or list named locks. Set concurrency (default 1 = exclusive; >=2 allows sharing up to the lowest active concurrency, letting compatible jobs bypass queued solo waiters). Set wait_seconds up to 270s to block in FIFO order until a compatible slot opens, with no polling. Leases default to 180s and release on turn end.', lockTool),
     tool('swarm_read_contracts', 'Read all pinned contracts or selected IDs.', contractTool),
     tool('swarm_submit_artifact', 'Submit a progress report or a local file. Reuse a tag for a new version.', submitTool),
     tool('swarm_list_artifacts', 'List progress reports, newest first.', listTool),
     tool('swarm_inspect_artifact', 'Inspect a report. Set include_image for image content up to 15 MiB.', inspectTool),
   ];
-  if (member.tier !== 'overseer') common.push(tool('swarm_propose_split',
-    'Suggest parallel slices. continue_slice is the zero-based index you keep. Continue work while awaiting approval.', splitTool));
-  if (!hierarchical) return [...buildWorkerDynamicTools(), ...common];
+  if (member.tier === 'deep_worker') {
+    return [
+      ...baseCommon,
+      tool('swarm_post', 'Post a private message to your parent in your private deep channel. Mention @<parent> with progress or final results.', z.object({ text: textField, attachments })),
+      tool('swarm_read', 'Read recent messages in your private deep channel with your parent.', z.object({ ...page, ...readOptions })),
+      tool('swarm_status', 'List your parent and sibling deep-workers in this private sub-unit.', z.object({})),
+      tool('swarm_ask_parent', 'Ask your parent agent a blocking question in your private deep channel and wait for a reply.', question),
+    ];
+  }
+  const common = member.tier === 'overseer'
+    ? baseCommon
+    : [...baseCommon, tool('swarm_propose_split',
+        'Suggest parallel slices. continue_slice is the zero-based index you keep. Continue work while awaiting approval.', splitTool)];
+  const deepTools = canSpawnDeepWorkers(member) ? buildDeepParentTools() : [];
+  if (!hierarchical) return [...buildWorkerDynamicTools(), ...common, ...deepTools];
   if (member.tier === 'overseer') {
     const tools = [
       tool('overseer_list_teams', 'Audit teams, workers, context usage, alerts and quota.', z.object({})),
-      tool('overseer_read_channel', 'Read main, leads, overseer or a team channel.', z.object({ channel: textField, ...page })),
+      tool('overseer_read_channel', 'Read main, leads, overseer, a team channel, or deep:<parent>.', z.object({ channel: textField, ...page })),
       tool('overseer_inspect_worker', 'Inspect a worker and recent events.', z.object({
         worker: textField, event_limit: z.number().int().positive().optional(),
       })),
@@ -432,6 +530,7 @@ function buildToolsForMember(member: SwarmMember, hierarchical: boolean): Dynami
     tool('swarm_post', 'Post to your team' + (lead ? ' or leads.' : '.'), z.object({ text: textField, attachments, ...scoped })),
     tool('swarm_read', 'Read recent posts in your channel.', z.object({ ...page, ...readOptions, ...scoped })),
     tool('swarm_status', 'List members in scope.', z.object(scoped)),
+    ...deepTools,
   ];
   if (!lead) return [...tools, tool('swarm_ask_lead', 'Ask your lead a question.', question)];
   return [
@@ -440,25 +539,39 @@ function buildToolsForMember(member: SwarmMember, hierarchical: boolean): Dynami
     tool('team_spawn_worker', 'Delegate a task within your team.', spawnChild),
     tool('team_control', 'Control a direct child or decide a proposal by proposal_id.', teamControl),
     tool('team_worktree', 'Manage a direct child worktree. Use sync_from_worker to copy changes between direct children of your team. Merge only into your team branch.', teamWorktree),
+    tool(
+      'team_customizations',
+      'Sub-orchestrator access to user custom instruction sets (.md). Mandatory docs are already injected; use action="list" / action="read" ONLY for optional task-specific docs to avoid context bloat. Use action="expand" on files with allow_model_expand=true, or action="create" when enabled.',
+      teamCustomizations,
+    ),
   ];
 }
 
 // A child-controlled name or role (e.g. "observer") must never grant audit access.
 function channelIdentity(member: SwarmMember) {
   if (!member.parent || member.parent === 'coordinator' || member.tier === 'overseer') return member;
-  return { name: member.name, group: member.group, tier: member.tier, role: 'team member' };
+  return { name: member.name, group: member.group, tier: member.tier, parent: member.parent, role: 'team member' };
 }
 
 function reportingChannel(member: SwarmMember): string | undefined {
+  if (member.tier === 'deep_worker' && member.parent && member.parent !== 'coordinator') {
+    return deepChannelForParent(member.parent);
+  }
   if (member.tier === 'overseer') return 'overseer';
   if (member.tier === 'sub_orchestrator') return 'leads';
   return member.parent && member.parent !== 'coordinator' ? member.group ?? undefined : undefined;
+}
+
+function memberReportingChannel(swarm: SwarmMeta, member: SwarmMember): string | undefined {
+  if (member.tier === 'deep_worker') return reportingChannel(member);
+  return isSwarmHierarchical(swarm) ? reportingChannel(member) : undefined;
 }
 
 // Persist per-worker instruction filters alongside the member for resume and handoff.
 type WorkerSettings = SwarmMember & {
   contracts?: string[]; nodePath?: string; bridgedPaths?: string[]; queuedImages?: RuntimeImageInput[];
   injectedContractVersions?: Record<string, number>;
+  pendingScopeUpdate?: string;
 };
 type SwarmWithRetiredPaths = SwarmMeta & {
   retiredWorktreePaths?: string[];
@@ -484,7 +597,8 @@ function contractUpdates(swarm: SwarmMeta, member: WorkerSettings, initial = fal
   if (member.seenContracts) member.seenContracts = versions;
   const lines: string[] = [];
   let budget = initial ? 8000 : 6000;
-  for (const c of Object.values(swarm.contracts ?? {})) {
+  const sortedContracts = Object.values(swarm.contracts ?? {}).sort((a, b) => a.id.localeCompare(b.id));
+  for (const c of sortedContracts) {
     if (member.contracts && !member.contracts.includes(c.id)) continue;
     if (Object.hasOwn(versions, c.id) && c.version <= versions[c.id]) continue;
     const block = `[${c.id} v${c.version}] ${c.title}\n${c.content.slice(0, 1800)}`;
@@ -498,93 +612,129 @@ function contractUpdates(swarm: SwarmMeta, member: WorkerSettings, initial = fal
   return `${title} (use swarm_read_contracts for full text):\n${lines.join('\n\n')}`;
 }
 
-function buildDeveloperInstructions(swarm: SwarmMeta, member: WorkerSettings, resume = false): string {
+export function buildDeveloperInstructions(
+  swarm: SwarmMeta,
+  member: WorkerSettings,
+  resume = false,
+  customizations?: CustomizationStore,
+): string {
   const hierarchical = isSwarmHierarchical(swarm);
   const team = member.group ? swarm.groups[member.group] : undefined;
-  const params = {
-    swarmTitle: swarm.title, workerName: member.name, ...member,
-    groups: Object.values(swarm.groups),
-    peers: Object.values(swarm.members).filter((m) => m.name !== member.name && !m.killed),
-  };
-  const peerList =
-    params.peers.length > 0
-      ? params.peers
-          .map((p) => `@${p.name}${p.group ? ` [#${p.group}]` : ''}${p.focus ? ` (${p.focus})` : ''}`)
-          .join(', ')
-      : '(none yet)';
-  const groupList =
-    params.groups.length > 0
-      ? params.groups
-          .map((g) => `#${g.id} (${g.label}${g.description ? `: ${g.description}` : ''})`)
-          .join('; ')
-      : '(no groups assigned yet)';
+  const isDeep = member.tier === 'deep_worker';
+
+  // 1. Static shared protocol block (byte-for-byte identical across sibling workers for cross-worker KV caching)
+  const staticProtocol: string[] = [];
+  if (isDeep) {
+    staticProtocol.push(
+      'Deep-worker protocol:',
+      '- You are an internal Codex deep-worker assisting your parent agent inside a private `deep:<parent>` channel (hidden from #main and unrelated teammates).',
+      '- You have native private-channel tools: `swarm_post`, `swarm_read`, `swarm_status`, `swarm_ask_parent`, `swarm_lock`, `swarm_read_contracts`, `swarm_submit_artifact`, `swarm_list_artifacts`, `swarm_inspect_artifact`.',
+      '- You cannot spawn further sub-workers or post to `#main` or team channels.',
+      '- Post concise, high-signal updates and final results to your parent via `swarm_post` mentioning `@<parent>`.',
+      '- Do not loop waiting for replies; after posting or asking via `swarm_ask_parent`, conclude your turn cleanly and the harness will wake you when your parent replies.',
+    );
+  } else if (hierarchical) {
+    if (member.tier === 'sub_orchestrator') {
+      staticProtocol.push(
+        'Sub-orchestrator protocol:',
+        '- Delegate tasks within your team with `team_spawn_worker`. Use `team_control` and `team_worktree` on direct children only.',
+        '- Model policy: default to gpt-6.3-astra (effort "xhigh"; "ultra" for deep/thorough tasks) for code, math, research, vision/video/audio, design, motion, and 3D; gemini-4-neon (effort "xhigh") for leads, critique, ideation, and writing; gemini-helium (effort "xhigh") ONLY for trivial non-dev discovery. Never use older Astras (<6.3), Sol, Terra, Luna, Carbon, Hydrogen, or Argon unless explicitly requested by the user. Never enable service_tier "fast" (2x quota) without explicit policy approval.',
+        '- Use `swarm_read`, `swarm_status`, and `swarm_post` with scope `team` or `leads`. Report to `@coordinator` on `#leads`. Escalate via `swarm_ask_coordinator`.',
+        '- After delegating, end your turn cleanly. The harness wakes you on child mentions, errors, or when all children finish. Do not poll.',
+        '- Under `team_branch`, review child diffs and merge approved work into your team integration branch, then ask Root to merge the team branch. Under `top_level`, review child diffs and ask Root to merge leaf branches.',
+      );
+      const customCtx = customizations?.buildOrchestratorContext('sub');
+      if (customCtx?.text) staticProtocol.push('', customCtx.text);
+    } else if (member.tier === 'overseer') {
+      staticProtocol.push(
+        'Overseer protocol:',
+        '- Audit swarms with `overseer_list_teams`, `overseer_read_channel`, and `overseer_inspect_worker`.',
+        '- Report with `swarm_post` to `#overseer` mentioning `@coordinator`. Advisory mode also permits `#leads`. Active mode permits all channels and `overseer_control`.',
+      );
+    } else {
+      staticProtocol.push(
+        'Swarm team-worker protocol:',
+        '- Use `swarm_post`, `swarm_read`, and `swarm_status` within your assigned team channel only. Report progress and results to your team lead.',
+        '- Ask questions with `swarm_ask_lead`. End your turn cleanly after reporting and wait for a wakeup; do not poll.',
+      );
+    }
+  } else {
+    staticProtocol.push(
+      'Swarm collaboration protocol:',
+      '- You have native board tools: `swarm_post`, `swarm_read`, `swarm_status`, `swarm_ask_coordinator`.',
+      '- Call `swarm_status()` anytime you need to discover who is working on what (groups, focuses, branches, statuses) before messaging peers.',
+      '- Post concise, high-signal updates with `swarm_post` mentioning `@coordinator` when you reach a milestone, finish your task, or hit a blocker.',
+      '- To collaborate with a specific peer, mention `@<peer-name>`. To message an entire workstream group, mention `@#<group-id>`.',
+      '- When you finish your assignment, call `swarm_post` with `@coordinator`, summarize files changed, verification/test commands run, and any follow-ups.',
+      '- Do not loop waiting for replies; after posting or escalating via `swarm_ask_coordinator`, conclude your turn cleanly and the orchestrator will wake you when a reply arrives.',
+    );
+  }
+
+  if (canSpawnDeepWorkers(member)) {
+    staticProtocol.push(
+      '',
+      'Deep-worker delegation (built-in replacement for native multi-agent):',
+      `- You have native tools to run up to ${MAX_DEEP_WORKERS_PER_PARENT} concurrent private Codex deep-workers in your own private channel: \`deep_spawn_worker\`, \`deep_control\`, \`deep_worktree\`, \`deep_post\`, \`deep_read\`, \`deep_status\`.`,
+      '- Deep-workers default to read-only in your working directory (seeing your live uncommitted edits) for fast parallel analysis, verification, or exploration. Pass `workspace: "worktree"` for isolated write-capable helpers, then inspect with `deep_worktree(action="diff")` and pull approved edits into your worktree via `deep_worktree(action="pull_into_parent")`.',
+      '- Pass `fork_context: true` to reuse your warm cached thread prefix when delegating closely related follow-ups.',
+      '- Deep-workers cannot spawn further workers, and their private chatter stays hidden from `#main` and teammates. After delegating, you may continue working or conclude your turn cleanly — the harness wakes you automatically when they report back or finish.',
+    );
+  }
+
+  // 2. Shared pinned contracts (deterministically sorted by ID so siblings share an identical prefix)
+  const sharedContracts = !resume ? contractUpdates(swarm, member, true) : '';
+
+  // 3. Worker-specific identity & scope tail (kept inside developerInstructions for authority + recency)
   const wtNote =
-    params.workspaceMode === 'worktree' && params.branchName
-      ? `You are working inside an isolated Git worktree at "${params.cwd}" on branch "${params.branchName}". Make edits freely and leave all changes as normal uncommitted working-tree files — do NOT run \`git add\`, \`git commit\`, or \`git push\` (the worktree gitdir/index.lock lives in the parent repo outside your sandbox). Use \`git --no-optional-locks status\` / \`git diff\` for read-only inspection; the coordinator will review your diff and auto-commit + merge your branch cleanly.`
-      : `You are working in the shared workspace at "${params.cwd}". Coordinate via the board before touching files owned by another worker.`;
+    member.workspaceMode === 'worktree' && member.branchName
+      ? `Working directory: isolated Git worktree at "${member.cwd}" on branch "${member.branchName}". Make edits freely and leave all changes as normal uncommitted working-tree files — do NOT run \`git add\`, \`git commit\`, or \`git push\` (the worktree gitdir/index.lock lives in the parent repo outside your sandbox). Use \`git --no-optional-locks status\` / \`git diff\` for read-only inspection; the ${isDeep ? 'parent/coordinator' : 'coordinator'} will review your diff and integrate cleanly.`
+      : isDeep
+        ? `Working directory: parent workspace "${member.cwd}" (read-only view of parent's live files).`
+        : `Working directory: shared workspace at "${member.cwd}". Coordinate via the board before touching files owned by another worker.`;
 
   const gate = member.completionGate;
-  const instructions = [
-    member.bridgedPaths?.length && `SAFETY: Bridged shared directories (${member.bridgedPaths.join(', ')}) link to the parent repo — NEVER run npm ci, pnpm install, rm -rf, or modify files inside them.`,
-    member.ownedFiles?.length && `Owned files (${member.ownershipMode ?? 'warn'}): ${member.ownedFiles.join(', ')}. Keep edits inside this scope.`,
-    gate && member.gateStatus !== 'bypassed' && [
-      'Completion gate.',
+  const identityLines: string[] = [
+    '## Your Identity & Scope',
+    `You are @${member.name} (${member.role}, ${member.runtime === 'gemini' ? 'Gemini' : 'Codex'}${member.group ? `, group: #${member.group}` : ''}) in swarm "${swarm.title}".`,
+    `Sandbox: ${member.sandbox}.`,
+  ];
+  if (isDeep && member.parent) {
+    identityLines.push(`Parent: @${member.parent}. Private channel: #${deepChannelForParent(member.parent)}.`);
+  } else if (hierarchical && member.tier === 'sub_orchestrator') {
+    identityLines.push(
+      `Team lead for #${member.group ?? 'main'}.${team?.mergeStrategy === 'team_branch' ? ` Team integration branch: ${team.integrationBranch ?? 'unavailable'} (mergeStrategy=team_branch).` : ' Merge strategy: top_level.'}`,
+    );
+  } else if (hierarchical && member.tier === 'overseer') {
+    identityLines.push(`Overseer mode: ${member.overseerMode ?? 'read_only'}.`);
+  } else if (hierarchical) {
+    identityLines.push(`Team channel: #${member.group ?? 'main'}. Report to @${member.parent ?? 'coordinator'}.`);
+  } else {
+    identityLines.push('Coordinated by @coordinator (Gemini in Antigravity).');
+  }
+  if (member.focus) identityLines.push(`Assigned focus: ${member.focus}`);
+  identityLines.push(wtNote);
+  if (member.bridgedPaths?.length) {
+    identityLines.push(`SAFETY: Bridged shared directories (${member.bridgedPaths.join(', ')}) link to the parent repo — NEVER run npm ci, pnpm install, rm -rf, or modify files inside them.`);
+  }
+  if (member.ownedFiles?.length) {
+    identityLines.push(`Owned files (${member.ownershipMode ?? 'warn'}): ${member.ownedFiles.join(', ')}. Keep edits inside this scope.`);
+  }
+  if (gate && member.gateStatus !== 'bypassed') {
+    identityLines.push([
+      'Completion gate:',
       (gate.requireArtifact || gate.requiredTags?.length) && 'Use swarm_submit_artifact for required progress reports.',
       gate.requireArtifact && 'Submit at least one artifact.',
       gate.requiredTags?.length && 'Required tags: ' + gate.requiredTags.join(', '),
       gate.visualChecklist && 'Visual checklist: ' + gate.visualChecklist,
       gate.verifyCommand && `Automatic verification command will run on completion: \`${gate.verifyCommand}\`. Ensure it passes cleanly.`,
-    ].filter(Boolean).join(' '),
-    !resume && contractUpdates(swarm, member, true),
-  ].filter(Boolean).join('\n');
-
-  if (hierarchical) {
-    const intro = [
-      `You are @${member.name} (${member.role}) in "${swarm.title}". Your sandbox is ${member.sandbox}.`,
-      member.focus ? `Your assigned focus is ${member.focus}.` : '',
-      wtNote, instructions,
-    ];
-    if (member.tier === 'sub_orchestrator') {
-      intro.push(
-        `Lead #${member.group}. Delegate with team_spawn_worker. Use team_control and team_worktree on direct children only.`,
-        'Model policy: default to gpt-6.3-astra (effort "xhigh"; "ultra" for deep/thorough tasks) for code, math, research, vision/video/audio, design, motion, and 3D; gemini-4-neon (effort "xhigh") for leads, critique, ideation, and writing; gemini-helium (effort "xhigh") ONLY for trivial non-dev discovery. Never use older Astras (<6.3), Sol, Terra, Luna, Carbon, Hydrogen, or Argon unless explicitly requested by the user. Never enable service_tier "fast" (2x quota) without explicit policy approval.',
-        'Use swarm_read, swarm_status and swarm_post with scope team or leads. Report to @coordinator on #leads. Escalate via swarm_ask_coordinator.',
-        'After delegating, end your turn cleanly. The harness wakes you on child mentions, errors or when all children finish. Do not poll.',
-        team?.mergeStrategy === 'team_branch'
-          ? `Review child diffs and merge approved work into the team_branch (${team.integrationBranch ?? 'unavailable'}). Ask Root to merge the team branch.`
-          : 'Under top_level, review child diffs and ask Root to merge leaf branches.',
-      );
-    } else if (member.tier === 'overseer') {
-      intro.push(
-        `Audit in ${member.overseerMode ?? 'read_only'} mode with overseer_list_teams, overseer_read_channel and overseer_inspect_worker.`,
-        'Report with swarm_post to #overseer mentioning @coordinator. Advisory mode also permits #leads. Active mode permits all channels and overseer_control.',
-      );
-    } else {
-      intro.push(
-        `Use swarm_post, swarm_read and swarm_status within #${member.group ?? 'main'} only. Report progress and results to @${member.parent ?? 'coordinator'}.`,
-        'Ask questions with swarm_ask_lead. End your turn after reporting and wait for a wakeup.',
-      );
-    }
-    return intro.filter(Boolean).join('\n');
+    ].filter(Boolean).join(' '));
   }
 
   return [
-    `You are ${member.runtime === 'gemini' ? 'Gemini' : 'Codex'} swarm worker "@${params.workerName}" (role: ${params.role}${params.group ? `, group: #${params.group}` : ''}) in swarm "${params.swarmTitle}", coordinated by @coordinator (Gemini in Antigravity).`,
-    params.focus ? `Your assigned focus: ${params.focus}` : null,
-    wtNote, instructions || null,
-    `Workstream groups: ${groupList}.`,
-    `Current peer workers: ${peerList}.`,
-    '',
-    'Swarm collaboration protocol:',
-    '- You have native board tools: `swarm_post`, `swarm_read`, `swarm_status`, `swarm_ask_coordinator`.',
-    '- Call `swarm_status()` anytime you need to discover who is working on what (groups, focuses, branches, statuses) before messaging peers.',
-    '- Post concise, high-signal updates with `swarm_post` mentioning `@coordinator` when you reach a milestone, finish your task, or hit a blocker.',
-    '- To collaborate with a specific peer, mention `@<peer-name>`. To message an entire workstream group, mention `@#<group-id>`.',
-    '- When you finish your assignment, call `swarm_post` with `@coordinator`, summarize files changed, verification/test commands run, and any follow-ups.',
-    '- Do not loop waiting for replies; after posting or escalating via `swarm_ask_coordinator`, conclude your turn cleanly and the orchestrator will wake you when a reply arrives.',
-  ]
-    .filter((line): line is string => line !== null)
-    .join('\n');
+    staticProtocol.join('\n'),
+    sharedContracts,
+    identityLines.join('\n'),
+  ].filter(Boolean).join('\n\n');
 }
 
 interface WorkerBridgeProvider {
@@ -600,7 +750,9 @@ export class SwarmOrchestrator extends EventEmitter {
   readonly codex: CodexAppServerPool;
   readonly quota: QuotaTracker;
   readonly usageAnalytics: UsageAnalyticsStore;
+  readonly customizations: CustomizationStore;
   readonly locks = new ResourceLockManager(() => this.store.bumpRevision());
+  private readonly startedAtMs = Date.now();
   private readonly deferredRemovals = new Set<NodeJS.Timeout>();
   private readonly activeVerifiers = new Map<string, ChildProcess>();
   private readonly verifierStops = new WeakMap<ChildProcess, Promise<boolean>>();
@@ -631,15 +783,18 @@ export class SwarmOrchestrator extends EventEmitter {
   private externalCodexThreads = new Map<string, number>();
   private externalCodexInitialized = false;
   private defaultWorkspaceDir: string;
+  private debugSettings: DebugRuntimeSettings;
 
   constructor(opts: { dataDir: string; defaultWorkspaceDir?: string }) {
     super();
     this.store = new BoardStore(opts.dataDir);
+    this.debugSettings = this.loadDebugSettings();
     this.codex = new CodexAppServerPool();
     this.codexAdapter = new CodexRuntimeAdapter(this.codex);
     this.gemini.on('notification', (n: JsonRpcNotification) => this.handleNotification(n));
     this.quota = new QuotaTracker(opts.dataDir);
     this.usageAnalytics = new UsageAnalyticsStore(opts.dataDir);
+    this.customizations = new CustomizationStore(opts.dataDir);
     this.usageAnalytics.seedFromExistingDataDir();
     this.quota.attachAnalytics(
       this.usageAnalytics,
@@ -702,6 +857,51 @@ export class SwarmOrchestrator extends EventEmitter {
 
   private get dataDir(): string {
     return this.store.dataDir;
+  }
+
+  private debugSettingsPath(): string {
+    return join(this.dataDir, 'runtime-settings.json');
+  }
+
+  private loadDebugSettings(): DebugRuntimeSettings {
+    const file = this.debugSettingsPath();
+    try {
+      if (existsSync(file)) {
+        const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<DebugRuntimeSettings>;
+        return { allowNativeSubagents: Boolean(raw.allowNativeSubagents) };
+      }
+    } catch {
+      // Fall back to safe defaults if runtime-settings.json is malformed.
+    }
+    return { allowNativeSubagents: false };
+  }
+
+  getDebugSettings(): DebugRuntimeSettings {
+    return { ...this.debugSettings };
+  }
+
+  updateDebugSettings(patch: Partial<DebugRuntimeSettings>): DebugRuntimeSettings {
+    this.debugSettings = {
+      allowNativeSubagents: patch.allowNativeSubagents !== undefined
+        ? Boolean(patch.allowNativeSubagents)
+        : this.debugSettings.allowNativeSubagents,
+    };
+    const file = this.debugSettingsPath();
+    mkdirSync(this.dataDir, { recursive: true });
+    const tmp = atomicTempPath(file);
+    writeFileSync(tmp, JSON.stringify(this.debugSettings, null, 2) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    renameSync(tmp, file);
+    this.store.bumpRevision();
+    return { ...this.debugSettings };
+  }
+
+  private codexThreadConfig(): Record<string, unknown> | undefined {
+    return this.debugSettings.allowNativeSubagents
+      ? undefined
+      : {
+          agents: { enabled: false },
+          features: { multi_agent: false, multi_agent_v2: false },
+        };
   }
 
   // Only explicit initialization may edit Git excludes. Metadata loaded from disk
@@ -1149,7 +1349,91 @@ export class SwarmOrchestrator extends EventEmitter {
     return { codex: this.codex.getRuntimeBinaryInfo(), gemini: this.gemini.getBinaryInfo() };
   }
 
-  async listModels(includeHidden = false) {
+  getDebugDiagnostics(): DebugDiagnosticsSnapshot {
+    const nowMs = Date.now();
+    const codexInfo = this.codex.getRuntimeBinaryInfo();
+    const geminiInfo = this.gemini.getBinaryInfo();
+    const q = this.quota.getSnapshot(nowMs);
+    const allCustomizations = this.customizations.list();
+    return {
+      checkedAt: new Date(nowMs).toISOString(),
+      server: {
+        pid: process.pid,
+        uptimeSec: Math.max(0, Math.floor((nowMs - this.startedAtMs) / 1000)),
+        nodeVersion: process.version,
+        platform: process.platform,
+        arch: process.arch,
+        dataDir: this.dataDir,
+        customizationsDir: this.customizations.dir,
+        customizationsCount: allCustomizations.length,
+        ipcUrl: this.workerBridgeProvider?.ipcUrl ?? null,
+        allowNativeSubagents: this.debugSettings.allowNativeSubagents,
+        envOverrides: {
+          AGY_BIN: process.env.AGY_BIN?.trim() || null,
+          CODEX_BIN: process.env.CODEX_BIN?.trim() || null,
+        },
+      },
+      runtimes: {
+        codex: {
+          ...codexInfo,
+          connected: this.codex.isConnected(),
+          pool: this.codex.getPoolStats(),
+          candidates: this.codex.getProbeDiagnostics(),
+        },
+        gemini: {
+          ...geminiInfo,
+          connected: this.gemini.isConnected(),
+          candidates: this.gemini.getProbeDiagnostics(),
+        },
+      },
+      storageStats: this.store.getStorageStats(),
+      quota: {
+        available: q.available,
+        geminiAvailable: Boolean(q.geminiAvailable),
+        lastError: q.error ?? null,
+        geminiLastError: q.geminiError ?? null,
+        updatedAt: q.updatedAt ?? null,
+        geminiUpdatedAt: q.geminiUpdatedAt ?? null,
+      },
+    };
+  }
+
+  async recheckRuntimes(opts?: {
+    runtime?: 'all' | 'codex' | 'gemini';
+    refreshQuota?: boolean;
+  }) {
+    const target = opts?.runtime ?? 'all';
+    const tasks: Array<Promise<unknown>> = [];
+    if (target === 'all' || target === 'gemini') {
+      tasks.push(this.gemini.recheckBinary().catch(() => null));
+    }
+    if (target === 'all' || target === 'codex') {
+      tasks.push((async () => {
+        const info = this.codex.getRuntimeBinaryInfo(true);
+        if (info.available && !this.codex.isConnected()) {
+          await this.codex.ensureStarted().catch(() => {});
+        }
+        return info;
+      })());
+    }
+    await Promise.allSettled(tasks);
+    if (opts?.refreshQuota !== false && (this.codex.isConnected() || this.gemini.getBinaryInfo().available)) {
+      await this.refreshQuota(true).catch(() => {});
+    }
+    this.store.bumpRevision();
+    return {
+      runtimes: this.runtimeInfo(),
+      codexConnected: this.codex.isConnected(),
+      geminiConnected: this.gemini.isConnected(),
+      models: [...this.codex.getCachedModels(), ...this.gemini.getCachedModels()].filter((m) => !m.hidden),
+      diagnostics: this.getDebugDiagnostics(),
+    };
+  }
+
+  async listModels(includeHidden = false, forceRefresh = false) {
+    if (forceRefresh) {
+      await this.recheckRuntimes({ runtime: 'all', refreshQuota: false });
+    }
     const catalogs = await Promise.all([this.codexAdapter, this.gemini].map(async (adapter) => {
       try {
         await adapter.ensureStarted();
@@ -1348,12 +1632,23 @@ export class SwarmOrchestrator extends EventEmitter {
     const adapter = this.getRuntimeAdapter(runtime);
     const tier = opts.tier ?? 'worker';
     if (tier === 'coordinator') throw new Error('Cannot spawn another coordinator.');
+    const isDeep = tier === 'deep_worker';
     const parent = opts.parent?.trim().toLowerCase() || 'coordinator';
     const baseName = validateWorkerBaseName(opts.name);
     const model = opts.model?.trim() || (runtime === 'gemini' ? 'gemini-4-neon' : 'gpt-6.3-astra');
-    const role = opts.role?.trim() || tier;
-    const workspaceMode = opts.workspace ?? 'inherit';
-    const sandbox = opts.sandbox ?? (tier === 'worker' ? 'workspace-write' : 'read-only');
+    const role = opts.role?.trim() || (isDeep ? 'deep-worker' : tier);
+    if (isDeep && opts.workspace === 'inherit' && opts.sandbox === 'workspace-write') {
+      throw new Error('Write-capable deep-workers require workspace="worktree" so they do not conflict with parent edits.');
+    }
+    const workspaceMode: WorkspaceMode = isDeep
+      ? (opts.workspace ?? (opts.sandbox === 'workspace-write' ? 'worktree' : 'inherit'))
+      : (opts.workspace ?? 'inherit');
+    const sandbox: SandboxMode = isDeep
+      ? (opts.sandbox ?? (workspaceMode === 'worktree' ? 'workspace-write' : 'read-only'))
+      : (opts.sandbox ?? (tier === 'worker' ? 'workspace-write' : 'read-only'));
+    if (isDeep && sandbox === 'danger-full-access') {
+      throw new Error('Deep-workers cannot use danger-full-access sandbox.');
+    }
     const approvalMode = opts.approvalMode ?? 'auto_review';
     const overseerMode = tier === 'overseer' ? opts.overseerMode ?? 'read_only' : undefined;
 
@@ -1381,20 +1676,46 @@ export class SwarmOrchestrator extends EventEmitter {
     await adapter.ensureStarted();
     const swarm = opts.swarmId ? this.requireSwarm(opts.swarmId) : this.getOrCreateActiveSwarm();
     const matched = adapter.getCachedModels().find((m) => m.id === model);
-    const effort = opts.effort?.trim() || defaultEffortForModel(model, matched?.defaultReasoningEffort);
+    const effort = opts.effort?.trim() || (isDeep ? 'xhigh' : defaultEffortForModel(model, matched?.defaultReasoningEffort));
     const serviceTier: ServiceTier | undefined =
       runtime === 'codex' && opts.serviceTier === 'fast' ? 'fast' : opts.serviceTier === 'default' ? 'default' : undefined;
     const policy = { ...DEFAULT_HIERARCHY_POLICY, ...swarm.hierarchy };
     const active = Object.values(swarm.members).filter((m) => !m.killed);
     let group = opts.group?.trim();
-    if (parent !== 'coordinator') {
+    let parentMember: SwarmMember | null = null;
+    if (isDeep) {
+      if (parent === 'coordinator') {
+        throw new Error('Deep-workers must be spawned by an active Codex max/ultra/persistent worker or sub_orchestrator.');
+      }
+      parentMember = swarm.members[parent] ?? null;
+      if (!parentMember || parentMember.killed || this.stopping.has(parentMember)) {
+        throw new Error(`Parent @${parent} must be an active worker or sub_orchestrator.`);
+      }
+      if (!canSpawnDeepWorkers(parentMember)) {
+        throw new Error(`@${parent} is not eligible to spawn deep-workers (requires Codex worker or sub_orchestrator with max/ultra/persistent effort; deep-workers cannot nest).`);
+      }
+      if (runtime !== 'codex') {
+        throw new Error('Deep-workers currently require the Codex runtime.');
+      }
+      const activeDeepForParent = active.filter((m) => m.parent === parent && m.tier === 'deep_worker').length;
+      if (activeDeepForParent + targets.length > MAX_DEEP_WORKERS_PER_PARENT) {
+        throw new Error(`@${parent} can have at most ${MAX_DEEP_WORKERS_PER_PARENT} concurrent deep-workers.`);
+      }
+      if (policy.allowedChildModels?.length && !policy.allowedChildModels.includes(model)) {
+        throw new Error(`Child model ${model} is not allowed.`);
+      }
+      if (opts.shareDeps === 'junction' && swarm.shareDeps === 'none') {
+        throw new Error('Cannot enable share_deps junction when swarm sharing is disabled.');
+      }
+      group = parentMember.group ?? undefined;
+    } else if (parent !== 'coordinator') {
       const lead = swarm.members[parent];
       if (!lead || lead.killed || this.stopping.has(lead) || getMemberTier(lead) !== 'sub_orchestrator' || !lead.group) {
         throw new Error(`Parent @${parent} must be an active sub_orchestrator with a team.`);
       }
       if (tier === 'overseer') throw new Error('Only the coordinator can spawn an overseer.');
       if (getMemberDepth(swarm, parent) + 1 > policy.maxDepth) throw new Error('Hierarchy maxDepth exceeded.');
-      if (active.filter((m) => m.parent === parent).length + targets.length > policy.maxChildrenPerLead) {
+      if (active.filter((m) => m.parent === parent && m.tier !== 'deep_worker').length + targets.length > policy.maxChildrenPerLead) {
         throw new Error(`@${parent} would exceed maxChildrenPerLead.`);
       }
       if (policy.allowedChildModels?.length && !policy.allowedChildModels.includes(model)) {
@@ -1404,6 +1725,7 @@ export class SwarmOrchestrator extends EventEmitter {
         throw new Error(`Child runtime ${runtime} is not allowed.`);
       }
       group = lead.group;
+      parentMember = lead;
     }
     if ((isSwarmHierarchical(swarm) || tier !== 'worker') && active.length + targets.length > policy.maxTotalWorkers) {
       throw new Error('Hierarchy maxTotalWorkers exceeded.');
@@ -1411,7 +1733,7 @@ export class SwarmOrchestrator extends EventEmitter {
     for (const t of targets) {
       const existing = swarm.members[t.name];
       if (existing?.killed && parent !== 'coordinator' && existing.parent !== parent) {
-        throw new Error(`Worker name @${t.name} belongs to another team.`);
+        throw new Error(`Worker name @${t.name} belongs to another ${existing.tier === 'deep_worker' ? 'parent' : 'team'}.`);
       }
       if (existing && (this.stopping.has(existing) || this.removing.has(existing))) {
         throw new Error(`Wait for @${t.name} cleanup to finish before reusing the name.`);
@@ -1421,11 +1743,22 @@ export class SwarmOrchestrator extends EventEmitter {
       }
     }
 
-    const ownershipWarnings = ownershipConflicts(targets.map(t => ({ name: t.name, ownedFiles: opts.ownedFiles })), active);
+    const effectiveOwnedFiles = opts.ownedFiles ?? (isDeep && workspaceMode === 'worktree' ? parentMember?.ownedFiles : undefined);
+    const conflictPeers = isDeep && parentMember ? active.filter((m) => m.name !== parentMember!.name) : active;
+    const ownershipWarnings = ownershipConflicts(
+      targets.map(t => ({ name: t.name, ownedFiles: effectiveOwnedFiles })),
+      conflictPeers,
+    );
     if (ownershipWarnings.length) {
       const notice = 'Ownership overlap: ' + ownershipWarnings.join('; ');
       if (opts.ownershipMode === 'block') throw new Error(notice);
-      this.store.appendMessage(swarm.id, 'system', notice.slice(0, 1200), 'system');
+      this.store.appendMessage(
+        swarm.id,
+        'system',
+        notice.slice(0, 1200),
+        'system',
+        isDeep ? { channel: deepChannelForParent(parent) } : undefined,
+      );
     }
 
     let forkSourceThreadId: string | null = null;
@@ -1442,7 +1775,7 @@ export class SwarmOrchestrator extends EventEmitter {
 
     const assignedGroupId = tier === 'overseer' || (!group && tier !== 'sub_orchestrator')
       ? null : normalizeGroupId(group || baseName);
-    if (assignedGroupId && parent === 'coordinator') {
+    if (assignedGroupId && parent === 'coordinator' && !isDeep) {
       let leadInfo: Partial<SwarmGroup> = {};
       if (tier === 'sub_orchestrator') {
         const mergeStrategy = opts.mergeStrategy ?? swarm.groups[assignedGroupId]?.mergeStrategy ?? policy.mergeStrategy;
@@ -1458,9 +1791,11 @@ export class SwarmOrchestrator extends EventEmitter {
       });
     }
     const team = assignedGroupId ? swarm.groups[assignedGroupId] : undefined;
-    const baseBranch = workspaceMode === 'worktree' && tier === 'worker'
-      ? opts.baseBranch?.trim() || (parent !== 'coordinator' && team?.mergeStrategy === 'team_branch'
-          ? team.integrationBranch : null) : null;
+    const baseBranch = workspaceMode === 'worktree' && (tier === 'worker' || isDeep)
+      ? opts.baseBranch?.trim() ||
+        (isDeep ? parentMember?.baseBranch || (team?.mergeStrategy === 'team_branch' ? team.integrationBranch : null) : null) ||
+        (!isDeep && parent !== 'coordinator' && team?.mergeStrategy === 'team_branch' ? team.integrationBranch : null)
+      : null;
     const wakeMode: WakeMode = opts.wakeMode ?? 'mentions';
     const approvalPolicy = approvalMode === 'never' ? 'never' : 'on-request';
     const approvalsReviewer = approvalMode === 'auto_review' ? 'auto_review' : 'user';
@@ -1474,9 +1809,9 @@ export class SwarmOrchestrator extends EventEmitter {
       const now = new Date().toISOString();
       const member: WorkerSettings = {
         name: target.name,
-        ownedFiles: opts.ownedFiles, ownershipMode: opts.ownershipMode ?? 'warn',
-        autoCompact: opts.autoCompact, shareDeps: opts.shareDeps ?? swarm.shareDeps,
-        sharePaths: opts.sharePaths ?? swarm.sharePaths,
+        ownedFiles: effectiveOwnedFiles, ownershipMode: opts.ownershipMode ?? (isDeep ? parentMember?.ownershipMode ?? 'warn' : 'warn'),
+        autoCompact: opts.autoCompact, shareDeps: opts.shareDeps ?? (isDeep ? parentMember?.shareDeps ?? swarm.shareDeps : swarm.shareDeps),
+        sharePaths: opts.sharePaths ?? (isDeep ? (parentMember as WorkerSettings | null)?.sharePaths ?? swarm.sharePaths : swarm.sharePaths),
         injectedContractVersions: {},
         completionGate: opts.completionGate, gateStatus: opts.completionGate ? 'pending' : null, gateRetries: 0,
         contracts: opts.contracts,
@@ -1494,7 +1829,7 @@ export class SwarmOrchestrator extends EventEmitter {
         sandbox,
         approvalMode,
         workspaceMode,
-        cwd: swarm.workspaceDir,
+        cwd: isDeep && workspaceMode === 'inherit' && parentMember ? parentMember.cwd : swarm.workspaceDir,
         worktreePath: null,
         branchName: null,
         lastReadSeq: this.store.getHeadSeq(swarm.id),
@@ -1557,7 +1892,9 @@ export class SwarmOrchestrator extends EventEmitter {
             this.store.upsertMember(swarm.id, member);
           }
 
-          const devInstructions = buildDeveloperInstructions(swarm, member);
+          const threadConfig = runtime === 'codex' ? this.codexThreadConfig() : undefined;
+          const isDeepFork = Boolean(isDeep && forkSourceThreadId && adapter.forkThread);
+          const devInstructions = isDeepFork ? '' : buildDeveloperInstructions(swarm, member, false, this.customizations);
           let threadId: string;
           if (forkSourceThreadId && adapter.forkThread) {
             const forked = await adapter.forkThread({
@@ -1565,11 +1902,13 @@ export class SwarmOrchestrator extends EventEmitter {
               threadId: forkSourceThreadId,
               cwd: member.cwd,
               model,
-              developerInstructions: devInstructions,
+              // Omit developerInstructions on deep_worker context forks to preserve the parent's warm KV cache prefix.
+              ...(isDeepFork ? {} : { developerInstructions: devInstructions }),
               sandbox,
               approvalPolicy,
               approvalsReviewer,
               excludeTurns: true,
+              config: threadConfig,
             });
             threadId = forked.threadId;
             this.forkSeedTokenThreads.add(threadId);
@@ -1586,6 +1925,7 @@ export class SwarmOrchestrator extends EventEmitter {
               serviceTier: member.serviceTier,
               workerBridge: this.workerBridge(swarm.id, member),
               ephemeral: false, nodePath: member.nodePath,
+              config: threadConfig,
             });
             threadId = started.threadId;
           }
@@ -1600,10 +1940,10 @@ export class SwarmOrchestrator extends EventEmitter {
 
           const briefMsg = this.store.appendMessage(
             swarm.id,
-            tier === 'worker' ? parent : 'coordinator',
+            tier === 'worker' || isDeep ? parent : 'coordinator',
             `@${member.name} ${target.brief}`,
             'brief',
-            { channel: hierarchical ? reportingChannel(member) : undefined },
+            { channel: memberReportingChannel(swarm, member) },
           );
           member.lastReadSeq = briefMsg.seq;
 
@@ -1611,15 +1951,38 @@ export class SwarmOrchestrator extends EventEmitter {
             id: randomUUID(),
             time: new Date().toISOString(),
             kind: 'system',
-            summary: `Spawned ${model} (effort=${effort}, sandbox=${sandbox}, wake=${wakeMode}${member.branchName ? `, branch=${member.branchName}` : ''})`,
+            summary: `Spawned ${model} (tier=${tier}, effort=${effort}, sandbox=${sandbox}, wake=${wakeMode}${isDeepFork ? ', fork_context' : ''}${member.branchName ? `, branch=${member.branchName}` : ''})`,
           });
 
-          const assignment = [
+          const assignmentParts: string[] = [];
+          if (isDeepFork) {
+            const privateCh = deepChannelForParent(parent);
+            assignmentParts.push(
+              `[Deep-Worker Mode — Role Override]`,
+              `You are now forked as private deep-worker @${member.name} assisting @${parent} on private channel #${privateCh}.`,
+              `Sandbox: ${sandbox}. Working directory: "${member.cwd}"${member.branchName ? ` (isolated worktree branch "${member.branchName}"; leave edits uncommitted)` : ' (read-only view of parent workspace)'}.`,
+              member.ownedFiles?.length ? `Owned files (${member.ownershipMode ?? 'warn'}): ${member.ownedFiles.join(', ')}.` : '',
+              `Only private-channel tools are permitted (swarm_post, swarm_read, swarm_status, swarm_ask_parent, swarm_lock, swarm_read_contracts, swarm_submit_artifact, swarm_list_artifacts, swarm_inspect_artifact). You cannot spawn sub-workers or post to #main/#<team>.`,
+              '',
+            );
+          } else if (!hierarchical && !isDeep) {
+            const peers = Object.values(swarm.members).filter((m) => m.name !== member.name && !m.killed && m.tier !== 'deep_worker');
+            const groups = Object.values(swarm.groups);
+            if (groups.length > 0) {
+              assignmentParts.push(`Workstream groups: ${groups.map((g) => `#${g.id} (${g.label})`).join('; ')}.`);
+            }
+            if (peers.length > 0) {
+              assignmentParts.push(`Current peers: ${peers.map((p) => `@${p.name}${p.group ? ` [#${p.group}]` : ''}`).join(', ')}.`);
+            }
+            if (assignmentParts.length > 0) assignmentParts.push('');
+          }
+          assignmentParts.push(
             `Board assignment (#${briefMsg.seq} from @${briefMsg.agent}):`,
             target.brief,
             '',
             `Execute this assignment now. Use swarm_post to report progress and final results to @${briefMsg.agent}.`,
-          ].join('\n');
+          );
+          const assignment = assignmentParts.filter((line) => line !== undefined).join('\n');
           if (member.paused) {
             // A pause may have arrived while the runtime was starting the thread.
             member.queuedMessages.unshift(assignment);
@@ -1855,6 +2218,11 @@ export class SwarmOrchestrator extends EventEmitter {
       if (keep) {
         proposer.ownedFiles = keep.ownedFiles;
         proposer.focus = keep.focus || proposer.focus;
+        (proposer as WorkerSettings).pendingScopeUpdate = [
+          'Scope update from approved split:',
+          `Owned files (${proposer.ownershipMode ?? 'warn'}): ${proposer.ownedFiles?.length ? proposer.ownedFiles.join(', ') : '(unrestricted)'}`,
+          proposer.focus ? `Focus: ${proposer.focus}` : '',
+        ].filter(Boolean).join('\n');
         this.store.upsertMember(swarm.id, proposer, { immediate: true });
       }
       for (const slice of targets) {
@@ -1970,7 +2338,7 @@ export class SwarmOrchestrator extends EventEmitter {
     const flagged = this.store.flagArtifact(swarm.id, artifact.id, params.text, this.store.getHeadSeq(swarm.id) + 1);
     const posted = await this.postBoardMessage({
       swarmId: swarm.id, agent: params.author ?? 'coordinator', text,
-      channel: isSwarmHierarchical(swarm) ? reportingChannel(member) ?? member.group ?? undefined : undefined,
+      channel: memberReportingChannel(swarm, member) ?? (isSwarmHierarchical(swarm) ? member.group ?? undefined : undefined),
       attachments: [{ artifactId: artifact.id, kind: artifact.kind, title: artifact.title,
         tag: artifact.tag, version: artifact.version, mimeType: artifact.mimeType ?? undefined }],
     });
@@ -2141,11 +2509,12 @@ export class SwarmOrchestrator extends EventEmitter {
       }
       if (sender.threadId) this.turnPostedFlag.set(sender.threadId, true);
     }
+    const deepOwner = deepChannelOwner(channel);
     const images = this.attachmentImages(swarm, params.agent, params.attachments);
     const msg = this.store.appendMessage(swarm.id, params.agent, params.text, kind, {
       channel, attachments: params.attachments, proposalId: params.proposalId,
     });
-    if (msg.mentions.includes('coordinator') || (msg.all && params.agent !== 'coordinator' && params.agent !== 'user')) {
+    if (!deepOwner && (msg.mentions.includes('coordinator') || (msg.all && params.agent !== 'coordinator' && params.agent !== 'user'))) {
       this.notifyWaiters('mention', swarm.id);
     }
     const woken: string[] = [];
@@ -2153,9 +2522,11 @@ export class SwarmOrchestrator extends EventEmitter {
     const queued: string[] = [];
 
     const recipients = new Set<string>([...msg.mentions, ...(msg.viaGroup ?? [])]);
+    const inDeepUnit = (m: SwarmMember) =>
+      !deepOwner || m.name.toLowerCase() === deepOwner || (m.tier === 'deep_worker' && m.parent?.toLowerCase() === deepOwner);
     if (msg.all) {
       for (const m of Object.values(swarm.members)) {
-        if (!m.killed && m.name !== params.agent) {
+        if (!m.killed && m.name !== params.agent && inDeepUnit(m)) {
           recipients.add(m.name);
         }
       }
@@ -2166,7 +2537,8 @@ export class SwarmOrchestrator extends EventEmitter {
         if (
           !m.killed &&
           m.name !== params.agent &&
-          m.wakeMode === 'any'
+          m.wakeMode === 'any' &&
+          inDeepUnit(m)
         ) {
           recipients.add(m.name);
         }
@@ -2241,9 +2613,25 @@ export class SwarmOrchestrator extends EventEmitter {
     member.ownedFiles = ownedFiles;
     member.ownershipMode = effectiveMode;
     if (params.focus !== undefined) member.focus = params.focus.trim() || null;
+    const scopeParts: string[] = [];
+    if (params.ownedFiles !== undefined || params.ownershipMode !== undefined) {
+      scopeParts.push(`Owned files (${effectiveMode}): ${ownedFiles?.length ? ownedFiles.join(', ') : '(unrestricted)'}`);
+    }
+    if (params.focus !== undefined) {
+      scopeParts.push(`Focus: ${member.focus ?? '(cleared)'}`);
+    }
+    if (scopeParts.length > 0) {
+      (member as WorkerSettings).pendingScopeUpdate = `Scope update from @coordinator:\n${scopeParts.join('\n')}`;
+    }
     this.store.upsertMember(swarm.id, member, { immediate: true });
     const note = `Updated scope for @${member.name} (${effectiveMode}).${warning ? ' ' + warning : ''}`.slice(0, 1200);
-    this.store.appendMessage(swarm.id, 'system', note, 'system');
+    this.store.appendMessage(
+      swarm.id,
+      'system',
+      note,
+      'system',
+      member.tier === 'deep_worker' ? { channel: memberReportingChannel(swarm, member) } : undefined,
+    );
     return { member, ownershipWarnings, note };
   }
 
@@ -2287,6 +2675,7 @@ export class SwarmOrchestrator extends EventEmitter {
       'coordinator',
       `Switched @${member.name} from ${prevModel} (${prevEffort}) to ${member.model} (${member.effort})${params.reason ? `: ${params.reason}` : ''}.`,
       'system',
+      member.tier === 'deep_worker' ? { channel: memberReportingChannel(swarm, member) } : undefined,
     );
     return { member, prevModel, prevEffort };
   }
@@ -2332,15 +2721,20 @@ export class SwarmOrchestrator extends EventEmitter {
       }
       packet = packet.match(/\S+\s*/g)?.slice(0, 500).join('').slice(0, 6000).trim() ?? '';
       if (!stillCurrent()) throw new Error('Handoff cancelled.');
-      const successor: WorkerSettings = { ...member, injectedContractVersions: {}, seenContracts: undefined };
+      if (member.tier !== 'deep_worker') {
+        await this.killDeepWorkersForParent(swarm.id, member.name, { removeWorktree: true, forceDeleteBranch: true });
+        if (!stillCurrent()) throw new Error('Handoff cancelled.');
+      }
+      const successor: WorkerSettings = { ...member, injectedContractVersions: {}, seenContracts: undefined, pendingScopeUpdate: undefined };
       const { threadId } = await adapter.startThread({
         swarmId: swarm.id,
         cwd: member.cwd, model: member.model, sandbox: member.sandbox, nodePath: member.nodePath,
         approvalPolicy: member.approvalMode === 'never' ? 'never' : 'on-request',
         approvalsReviewer: member.approvalMode === 'auto_review' ? 'auto_review' : 'user',
-        developerInstructions: buildDeveloperInstructions(swarm, successor) + '\nHandoff from previous thread:\n' + packet,
+        developerInstructions: buildDeveloperInstructions(swarm, successor, false, this.customizations) + '\n\nHandoff from previous thread:\n' + packet,
         dynamicTools: buildToolsForMember(member, isSwarmHierarchical(swarm)),
         workerBridge: this.workerBridge(swarm.id, member), ephemeral: false,
+        config: adapter.runtime === 'codex' ? this.codexThreadConfig() : undefined,
       });
       if (!stillCurrent()) {
         await adapter.unsubscribeThread?.(threadId);
@@ -2416,6 +2810,7 @@ export class SwarmOrchestrator extends EventEmitter {
       'coordinator',
       `Triggered context compaction on @${member.name}.`,
       'system',
+      member.tier === 'deep_worker' ? { channel: memberReportingChannel(swarm, member) } : undefined,
     );
     return {
       compacted: true,
@@ -2456,6 +2851,11 @@ export class SwarmOrchestrator extends EventEmitter {
     const brief = params.text.trim();
     if (!brief) throw new Error('text (new assignment brief) is required for recycle.');
 
+    if (member.tier !== 'deep_worker') {
+      await this.killDeepWorkersForParent(swarm.id, member.name, { removeWorktree: true, forceDeleteBranch: true });
+      assertRecyclable();
+    }
+
     let resetSummary: string | undefined;
     const shouldReset = params.resetWorktree ?? Boolean(member.worktreePath && member.branchName);
     if (shouldReset && member.worktreePath && member.branchName) {
@@ -2487,6 +2887,16 @@ export class SwarmOrchestrator extends EventEmitter {
     if (params.ownedFiles !== undefined) {
       member.ownedFiles = params.ownedFiles;
     }
+    if (params.focus !== undefined || params.ownedFiles !== undefined) {
+      const parts: string[] = [];
+      if (params.ownedFiles !== undefined) {
+        parts.push(`Owned files (${member.ownershipMode ?? 'warn'}): ${member.ownedFiles?.length ? member.ownedFiles.join(', ') : '(unrestricted)'}`);
+      }
+      if (params.focus !== undefined) {
+        parts.push(`Focus: ${member.focus ?? '(cleared)'}`);
+      }
+      member.pendingScopeUpdate = `Updated scope on recycle:\n${parts.join('\n')}`;
+    }
     if (params.completionGate !== undefined) {
       member.completionGate = params.completionGate;
       member.gateStatus = params.completionGate ? 'pending' : null;
@@ -2500,7 +2910,7 @@ export class SwarmOrchestrator extends EventEmitter {
     this.store.upsertMember(swarm.id, member, { immediate: true });
 
     const sender = params.agent ?? 'coordinator';
-    const channel = isSwarmHierarchical(swarm) ? reportingChannel(member) : undefined;
+    const channel = memberReportingChannel(swarm, member);
     const boardPost = this.store.appendMessage(
       swarm.id,
       sender,
@@ -2556,7 +2966,7 @@ export class SwarmOrchestrator extends EventEmitter {
       agent,
       `@${member.name} ${params.text}`,
       'post',
-      { channel: isSwarmHierarchical(swarm) ? reportingChannel(member) : undefined, attachments: params.attachments },
+      { channel: memberReportingChannel(swarm, member), attachments: params.attachments },
     );
     const outcome = await this.deliverMessageToWorker(
       swarm.id,
@@ -2600,8 +3010,43 @@ export class SwarmOrchestrator extends EventEmitter {
     }
   }
 
+  private async killDeepWorkersForParent(
+    swarmId: string,
+    parentName: string,
+    opts: { removeWorktree?: boolean; forceDeleteBranch?: boolean } = {},
+  ): Promise<string[]> {
+    const swarm = this.requireSwarm(swarmId);
+    const children = Object.values(swarm.members).filter(
+      (m) => !m.killed && m.tier === 'deep_worker' && m.parent === parentName,
+    );
+    const killed: string[] = [];
+    for (const child of children) {
+      if (child.killed || swarm.members[child.name] !== child || this.stopping.has(child)) continue;
+      try {
+        await this.killWorker({
+          swarmId,
+          worker: child.name,
+          removeWorktree: opts.removeWorktree ?? Boolean(child.worktreePath),
+          forceDeleteBranch: opts.forceDeleteBranch ?? true,
+        });
+        killed.push(child.name);
+      } catch {
+        // Continue cleaning up remaining deep-workers even if one fails.
+      }
+    }
+    return killed;
+  }
+
   private async stopWorker(swarm: SwarmMeta, member: SwarmMember,
     params: { removeWorktree?: boolean; forceDeleteBranch?: boolean }) {
+    // Kill and clean up any private deep-workers owned by this parent BEFORE removing the parent's worktree
+    // so inherit-mode deep-workers release directory handles and protected-path guards first.
+    if (member.tier !== 'deep_worker') {
+      await this.killDeepWorkersForParent(swarm.id, member.name, {
+        removeWorktree: Boolean(params.removeWorktree),
+        forceDeleteBranch: Boolean(params.forceDeleteBranch),
+      });
+    }
     const targetPath = member.worktreePath;
     const targetBranch = member.branchName;
     const verifier = this.activeVerifiers.get(`${swarm.id}:${member.name}`);
@@ -2696,6 +3141,7 @@ export class SwarmOrchestrator extends EventEmitter {
       'coordinator',
       `Stopped worker @${member.name}.${worktreeNote ? ` (${worktreeNote})` : ''}`,
       'system',
+      member.tier === 'deep_worker' ? { channel: memberReportingChannel(swarm, member) } : undefined,
     );
     this.notifyWaiters('all_idle', swarm.id);
     return { killed: true, worktreeNote };
@@ -3141,6 +3587,7 @@ export class SwarmOrchestrator extends EventEmitter {
         ? `Synced @${member.name}'s worktree (\`${member.branchName}\`) with latest \`${res.baseBranch}\` (${res.mode}).`
         : `Failed syncing @${member.name}'s worktree with \`${res.baseBranch}\`: ${res.summary}`,
       'system',
+      member.tier === 'deep_worker' ? { channel: memberReportingChannel(swarm, member) } : undefined,
     );
     return res;
   }
@@ -3178,6 +3625,7 @@ export class SwarmOrchestrator extends EventEmitter {
         ? `Synced @${member.name}'s worktree (\`${member.branchName}\`) with latest \`${res.baseBranch}\` (${res.mode}).`
         : `Failed syncing @${member.name}'s worktree with \`${res.baseBranch}\`: ${res.summary}`,
       'system',
+      member.tier === 'deep_worker' ? { channel: memberReportingChannel(swarm, member) } : undefined,
     );
     return res;
   }
@@ -3235,7 +3683,18 @@ export class SwarmOrchestrator extends EventEmitter {
       sourceWorkerName: source.name, sourceWorktreePath: from.path, sourceBranchName: from.branch,
       files: params.files, force: params.force,
     });
-    this.store.appendMessage(swarm.id, 'system', `Sync @${source.name} to @${target.name}: ${result.summary}`, 'system');
+    if (result.ok) invalidateWorktreeDiffCache(to.path);
+    const deepChannel =
+      source.tier === 'deep_worker' && source.parent ? deepChannelForParent(source.parent)
+      : target.tier === 'deep_worker' && target.parent ? deepChannelForParent(target.parent)
+      : undefined;
+    this.store.appendMessage(
+      swarm.id,
+      'system',
+      `Sync @${source.name} to @${target.name}: ${result.summary}`,
+      'system',
+      deepChannel ? { channel: deepChannel } : undefined,
+    );
     return result;
   }
 
@@ -3636,7 +4095,7 @@ export class SwarmOrchestrator extends EventEmitter {
       states ? { ...message, memberStates: states[message.seq] ?? {} } : message);
 
     const members = Object.values(meta.members).map((member) => {
-      const { lastAssistantMessage, injectedContractVersions, bridgedPaths, sharePaths, ...visible } = member as WorkerSettings;
+      const { lastAssistantMessage, injectedContractVersions, pendingScopeUpdate, bridgedPaths, sharePaths, ...visible } = member as WorkerSettings;
       return { ...visible, unread: Math.max(0, head - member.lastReadSeq) };
     });
     const edges = this.store.getCachedEdges(meta.id);
@@ -3691,12 +4150,17 @@ export class SwarmOrchestrator extends EventEmitter {
       : null;
 
     const messages = () => {
-      if (!opts.leadsOnly) return { newMessages: this.store.getMessages(swarm.id, { sinceSeq, channel: opts.channel }) };
+      const includeDeep = Boolean(opts.includeDeep) || isDeepChannel(opts.channel);
+      if (!opts.leadsOnly) {
+        const raw = this.store.getMessages(swarm.id, { sinceSeq, channel: opts.channel });
+        return { newMessages: includeDeep ? raw : raw.filter((m) => !isDeepChannel(m.channel)) };
+      }
       const hidden = new Set<string>();
       let hiddenTeamPostCount = 0;
       const channel = opts.channel ? normalizeChannelId(opts.channel) ?? 'main' : undefined;
       const newMessages = this.store.getMessages(swarm.id, { sinceSeq }).filter(m => {
         const ch = m.channel ?? 'main';
+        if (!includeDeep && isDeepChannel(ch)) return false;
         if (m.mentions.includes('coordinator') || m.all || (channel ? ch === channel : ROOT_CHANNELS.includes(ch))) return true;
         if (!ROOT_CHANNELS.includes(ch)) {
           hidden.add(ch);
@@ -3872,6 +4336,10 @@ export class SwarmOrchestrator extends EventEmitter {
     if (includeContracts) {
       const updates = contractUpdates(this.requireSwarm(swarmId), member);
       if (updates) sections.push(updates);
+      if (member.pendingScopeUpdate) {
+        sections.push(member.pendingScopeUpdate);
+        delete member.pendingScopeUpdate;
+      }
     }
 
     // Include concise digest of visible board posts missed between member.lastReadSeq and msgSeq
@@ -3957,29 +4425,39 @@ export class SwarmOrchestrator extends EventEmitter {
   private async resumeWorkerThread(swarmId: string, member: SwarmMember) {
     const adapter = this.getRuntimeAdapter(member.runtime);
     if (!adapter.resumeThread || !member.threadId) throw new Error(`Cannot resume @${member.name}.`);
-    const options = {
+    const isCodex = adapter.runtime === 'codex';
+    await adapter.resumeThread({
       swarmId,
-      threadId: member.threadId, cwd: member.cwd, model: member.model, sandbox: member.sandbox,
+      threadId: member.threadId,
+      cwd: member.cwd,
+      model: member.model,
+      sandbox: member.sandbox,
       approvalPolicy: member.approvalMode === 'never' ? 'never' : 'on-request',
       approvalsReviewer: member.approvalMode === 'auto_review' ? 'auto_review' : 'user',
-      developerInstructions: buildDeveloperInstructions(this.requireSwarm(swarmId), member, true),
+      // Omit developerInstructions on Codex thread/resume so Codex preserves the thread's
+      // original cached developer prompt verbatim instead of mutating/busting the KV prefix.
+      ...(isCodex ? {} : { developerInstructions: buildDeveloperInstructions(this.requireSwarm(swarmId), member, true, this.customizations) }),
+      config: isCodex ? this.codexThreadConfig() : undefined,
       nodePath: (member as WorkerSettings).nodePath,
       workerBridge: this.workerBridge(swarmId, member),
       excludeTurns: true,
-    } as const;
-    await adapter.resumeThread(options);
+    });
   }
 
   private async startQueuedTurn(swarmId: string, member: WorkerSettings) {
     if (member.paused || !member.queuedMessages.length) return;
     const updates = contractUpdates(this.requireSwarm(swarmId), member);
+    const scopeUpdate = member.pendingScopeUpdate;
+    if (scopeUpdate) delete member.pendingScopeUpdate;
     const messages = member.queuedMessages.splice(0);
-    if (updates) messages[0] = updates + '\n\n' + messages[0];
+    const prefix = [updates, scopeUpdate].filter(Boolean).join('\n\n');
+    if (prefix) messages[0] = prefix + '\n\n' + messages[0];
     const images = member.queuedImages?.splice(0);
     try {
       await this.startWorkerTurn(swarmId, member, messages.join('\n\n---\n\n'), images);
     } catch (err) {
       if (!member.killed && this.store.getMember(swarmId, member.name) === member) {
+        if (scopeUpdate && !member.pendingScopeUpdate) member.pendingScopeUpdate = scopeUpdate;
         member.queuedMessages.unshift(...messages);
         if (images?.length) (member.queuedImages ??= []).unshift(...images);
         this.store.upsertMember(swarmId, member, { immediate: true });
@@ -4169,7 +4647,7 @@ export class SwarmOrchestrator extends EventEmitter {
           `@coordinator Approval needed (${approval.id}): ${summary}`,
           'approval',
         );
-        if (member.parent && member.parent !== 'coordinator' && isSwarmHierarchical(this.requireSwarm(located.swarmId))) {
+        if (member.parent && member.parent !== 'coordinator' && (member.tier === 'deep_worker' || isSwarmHierarchical(this.requireSwarm(located.swarmId)))) {
           this.alertLead(located.swarmId, member, `@${member.name} needs Root approval (${approval.id}).`);
         }
       }
@@ -4207,8 +4685,10 @@ export class SwarmOrchestrator extends EventEmitter {
     const hierarchical = isSwarmHierarchical(swarm);
     const lead = member.tier === 'sub_orchestrator';
     const overseer = member.tier === 'overseer';
+    const isDeep = member.tier === 'deep_worker';
     const leadsScope = lead && args.scope === 'leads';
     const teamChannel = member.group ?? 'main';
+    const deepPrivateChannel = isDeep && member.parent ? deepChannelForParent(member.parent) : undefined;
 
     if (toolName === 'swarm_lock') {
       const opts = lockTool.parse(args);
@@ -4227,9 +4707,11 @@ export class SwarmOrchestrator extends EventEmitter {
       const { compare_to, post_to_board, channel: reqChannel, ...opts } = submitTool.parse(args);
       const artifact = this.submitArtifact({ ...opts, swarmId, worker: workerName, compareTo: compare_to });
       if (post_to_board) {
-        const postChannel = hierarchical
-          ? (lead && reqChannel === 'leads' ? 'leads' : reportingChannel(member))
-          : (reqChannel ? normalizeChannelId(reqChannel) : member.group ?? undefined);
+        const postChannel = isDeep
+          ? deepPrivateChannel
+          : hierarchical
+            ? (lead && reqChannel === 'leads' ? 'leads' : reportingChannel(member))
+            : (reqChannel ? normalizeChannelId(reqChannel) : member.group ?? undefined);
         const tagVer = artifact.tag ? ` [${artifact.tag} v${artifact.version}]` : '';
         const text = `Submitted progress report: ${artifact.title}${tagVer}${artifact.summary ? ` — ${artifact.summary}` : ''}`;
         const posted = await this.postBoardMessage({
@@ -4273,6 +4755,101 @@ export class SwarmOrchestrator extends EventEmitter {
           ...slice, focus: slice.focus ?? '', ownedFiles: owned_files, contractNote: contract_note,
         })),
       });
+    }
+    if (toolName === 'team_customizations') {
+      if (!lead) {
+        throw new Error('Custom instruction sets are only accessible to @coordinator and sub-orchestrators.');
+      }
+      const opts = teamCustomizations.parse(args);
+      if (opts.action === 'list') {
+        const items = this.customizations.list({
+          enabledOnly: true,
+          status: opts.status,
+          category: opts.category,
+          query: opts.query,
+          tags: opts.tags,
+        });
+        return {
+          settings: this.customizations.getSettings(),
+          count: items.length,
+          items: items.map(({ id, title, category, status, when, tags, allowModelExpand, updatedAt }) => ({
+            id, title, category, status, when, tags, allowModelExpand, updatedAt,
+          })),
+        };
+      }
+      if (opts.action === 'read') {
+        const doc = this.customizations.read(textField.parse(opts.id));
+        if (doc.status === 'disabled') {
+          throw new Error(`Customization "${doc.id}" is disabled.`);
+        }
+        this.store.appendWorkerEvent(swarmId, workerName, {
+          id: randomUUID(),
+          time: new Date().toISOString(),
+          kind: 'tool_call',
+          summary: `team_customizations(read: ${doc.id})`,
+        });
+        return {
+          id: doc.id,
+          title: doc.title,
+          category: doc.category,
+          status: doc.status,
+          when: doc.when,
+          tags: doc.tags,
+          allowModelExpand: doc.allowModelExpand,
+          content: doc.content,
+        };
+      }
+      if (opts.action === 'expand') {
+        const updated = this.customizations.modelExpand({
+          id: textField.parse(opts.id),
+          mode: opts.mode,
+          content: textField.parse(opts.content),
+          when: opts.when,
+          tags: opts.tags,
+        });
+        this.store.bumpRevision();
+        this.store.appendWorkerEvent(swarmId, workerName, {
+          id: randomUUID(),
+          time: new Date().toISOString(),
+          kind: 'tool_call',
+          summary: `team_customizations(expand: ${updated.id})`,
+        });
+        return {
+          id: updated.id,
+          title: updated.title,
+          category: updated.category,
+          status: updated.status,
+          when: updated.when,
+          tags: updated.tags,
+          allowModelExpand: updated.allowModelExpand,
+          updatedAt: updated.updatedAt,
+        };
+      }
+      const created = this.customizations.modelCreate({
+        id: opts.id,
+        title: textField.parse(opts.title),
+        category: opts.category,
+        when: opts.when,
+        tags: opts.tags,
+        content: textField.parse(opts.content),
+      });
+      this.store.bumpRevision();
+      this.store.appendWorkerEvent(swarmId, workerName, {
+        id: randomUUID(),
+        time: new Date().toISOString(),
+        kind: 'tool_call',
+        summary: `team_customizations(create: ${created.id})`,
+      });
+      return {
+        id: created.id,
+        title: created.title,
+        category: created.category,
+        status: created.status,
+        when: created.when,
+        tags: created.tags,
+        allowModelExpand: created.allowModelExpand,
+        updatedAt: created.updatedAt,
+      };
     }
     if (toolName === 'team_control' && (args.action === 'approve_split' || args.action === 'reject_split')) {
       const opts = teamControl.parse(args);
@@ -4387,11 +4964,235 @@ export class SwarmOrchestrator extends EventEmitter {
       return this.getWorkerDetailAsync({ swarmId, worker: textField.parse(args.worker), eventLimit });
     }
 
+    if (toolName === 'deep_spawn_worker') {
+      if (!canSpawnDeepWorkers(member)) {
+        throw new Error(`@${workerName} is not eligible to spawn deep-workers.`);
+      }
+      const { wake_mode, owned_files, fork_context, ...child } = deepSpawnChild.parse(args);
+      const { spawned, ownershipWarnings } = await this.spawnWorkers({
+        swarmId,
+        parent: workerName,
+        tier: 'deep_worker',
+        runtime: 'codex',
+        name: child.name,
+        brief: child.brief,
+        focus: child.focus,
+        role: child.role ?? 'deep-worker',
+        model: child.model ?? member.model,
+        effort: child.effort ?? 'xhigh',
+        workspace: child.workspace,
+        sandbox: child.sandbox,
+        approvalMode: member.approvalMode,
+        ownedFiles: owned_files,
+        forkFrom: fork_context ? workerName : undefined,
+        wakeMode: wake_mode,
+        contracts: child.contracts,
+      });
+      return {
+        channel: deepChannelForParent(workerName),
+        ownershipWarnings,
+        spawned: spawned.map(({ name, status, model, effort, sandbox, workspaceMode, branchName }) => ({
+          name, status, model, effort, sandbox, workspaceMode, branchName,
+        })),
+      };
+    }
+
+    if (toolName === 'deep_control' || toolName === 'deep_worktree') {
+      if (!canSpawnDeepWorkers(member)) {
+        throw new Error(`@${workerName} is not eligible to manage deep-workers.`);
+      }
+      const worker = textField.parse(args.worker);
+      const target = this.requireMember(swarmId, worker);
+      if (target.tier !== 'deep_worker' || target.parent !== workerName) {
+        throw new Error(`@${worker} is not a direct deep-worker of @${workerName}.`);
+      }
+      const ref = { swarmId, worker: target.name };
+      if (toolName === 'deep_worktree') {
+        const opts = deepWorktree.parse(args);
+        if (opts.action === 'diff') return { ...await this.getWorkerDiffAsync({ ...ref, bypassCache: true }) };
+        if (opts.action === 'sync') {
+          return { ...await this.syncWorktreeAsync({ ...ref, mode: opts.mode, preserveUncommitted: opts.preserve_uncommitted }) };
+        }
+        if (opts.action === 'cleanup') {
+          return this.cleanupWorktree({ ...ref, forceDeleteBranch: opts.force_delete_branch });
+        }
+        if (opts.action === 'pull_into_parent') {
+          if (member.workspaceMode !== 'worktree' || !member.worktreePath || !member.branchName) {
+            throw new Error('pull_into_parent requires the parent to have an isolated worktree. Inspect with deep_worktree(action="diff") or integrate via team/coordinator worktree merge.');
+          }
+          if (target.workspaceMode !== 'worktree' || !target.worktreePath || !target.branchName) {
+            throw new Error(`@${target.name} does not have an isolated worktree to pull from.`);
+          }
+          return {
+            ...await this.syncFromWorkerAsync({
+              swarmId,
+              worker: workerName,
+              fromWorker: target.name,
+              files: opts.files,
+              force: opts.force,
+            }),
+          };
+        }
+        // sync_from_worker: copy changes from a sibling deep-worker OR from the parent itself into target deep-worker
+        const source = this.requireMember(swarmId, textField.parse(opts.from_worker));
+        const isParentSource = source.name === workerName;
+        const isSiblingDeep = source.tier === 'deep_worker' && source.parent === workerName;
+        if (target.killed || target.status === 'killed' || source.killed || source.status === 'killed' || (!isParentSource && !isSiblingDeep)) {
+          throw new Error('sync_from_worker requires live deep-workers belonging to you (or yourself as source).');
+        }
+        return { ...await this.syncFromWorkerAsync({ ...ref, fromWorker: source.name, files: opts.files, force: opts.force }) };
+      }
+
+      const opts = deepControl.parse(args);
+      switch (opts.action) {
+        case 'steer': {
+          const { outcome, boardPost } = await this.steerWorker({ ...ref, agent: workerName, text: textField.parse(opts.text) });
+          return { outcome, seq: boardPost.seq, channel: boardPost.channel };
+        }
+        case 'interrupt': return this.interruptWorker(ref);
+        case 'compact': return this.compactWorker(ref);
+        case 'kill': return this.killWorker({
+          ...ref, removeWorktree: opts.remove_worktree ?? Boolean(target.worktreePath), forceDeleteBranch: opts.force_delete_branch ?? true,
+        });
+        case 'set_wake_mode': {
+          if (!opts.wake_mode) throw new Error('wake_mode is required.');
+          this.setWorkerWakeMode({ ...ref, wakeMode: opts.wake_mode });
+          return { worker: target.name, wakeMode: opts.wake_mode };
+        }
+        case 'set_model': {
+          const model = textField.parse(opts.model);
+          const allowed = swarm.hierarchy?.allowedChildModels;
+          if (allowed?.length && !allowed.includes(model)) throw new Error(`Child model ${model} is not allowed.`);
+          const result = await this.setWorkerModel({ ...ref, model, effort: opts.effort });
+          return { worker: target.name, model, effort: result.member.effort };
+        }
+        case 'recycle': {
+          if (opts.owned_files?.length === 0 && target.ownedFiles?.length) {
+            throw new Error('Cannot clear owned_files on a scoped deep-worker.');
+          }
+          const rec = await this.recycleWorker({
+            ...ref,
+            agent: workerName,
+            text: textField.parse(opts.text),
+            resetWorktree: opts.reset_worktree,
+            compact: opts.compact,
+            focus: opts.focus,
+            ownedFiles: opts.owned_files,
+          });
+          return { worker: target.name, seq: rec.boardPost.seq, resetSummary: rec.resetSummary, compacted: rec.compacted };
+        }
+      }
+    }
+
+    if (toolName === 'deep_post') {
+      if (!canSpawnDeepWorkers(member)) {
+        throw new Error(`@${workerName} is not eligible to use deep_post.`);
+      }
+      const opts = deepPost.parse(args);
+      const channel = deepChannelForParent(workerName);
+      const posted = await this.postBoardMessage({
+        swarmId,
+        agent: workerName,
+        text: opts.text,
+        deliver: opts.deliver,
+        kind: 'post',
+        attachments: opts.attachments?.map(({ artifact_id, mime_type, ...item }) => ({
+          ...item, artifactId: item.artifactId ?? artifact_id, mimeType: item.mimeType ?? mime_type,
+        })),
+        channel,
+      });
+      this.store.appendWorkerEvent(swarmId, workerName, {
+        id: randomUUID(),
+        time: new Date().toISOString(),
+        kind: 'tool_call',
+        summary: `deep_post (#${posted.message.seq} in #${channel})`,
+        detail: opts.text.slice(0, 3000),
+      });
+      return {
+        ok: true,
+        seq: posted.message.seq,
+        channel,
+        head: this.store.getHeadSeq(swarmId),
+        woken: posted.woken,
+        steered: posted.steered,
+        queued: posted.queued,
+      };
+    }
+
+    if (toolName === 'deep_read') {
+      if (!canSpawnDeepWorkers(member)) {
+        throw new Error(`@${workerName} is not eligible to use deep_read.`);
+      }
+      const channel = deepChannelForParent(workerName);
+      const maxChars = args.full === true ? Infinity
+        : typeof args.max_chars_per_message === 'number' && Number.isFinite(args.max_chars_per_message)
+          ? Math.max(1, Math.min(24000, Math.floor(args.max_chars_per_message))) : 3000;
+      const sinceSeq = typeof args.since_seq === 'number' ? args.since_seq : 0;
+      const limit = typeof args.limit === 'number' ? Math.max(1, Math.min(args.limit, 100)) : 30;
+      const msgs = this.store.getMessages(swarmId, { sinceSeq, limit, channel });
+      const head = this.store.getHeadSeq(swarmId);
+      return {
+        head,
+        channel,
+        messages: msgs.map((m) => ({
+          seq: m.seq,
+          agent: m.agent,
+          channel: m.channel ?? channel,
+          time: m.time,
+          mentions: m.mentions,
+          all: m.all,
+          ...(m.text.length > maxChars ? {
+            text: `${m.text.slice(0, maxChars)}… [truncated ${m.text.length - maxChars} chars; pass full=true to read verbatim]`,
+            truncated: true, fullChars: m.text.length,
+          } : { text: m.text }),
+          attachments: m.attachments, kind: m.kind,
+        })),
+      };
+    }
+
+    if (toolName === 'deep_status') {
+      if (!canSpawnDeepWorkers(member)) {
+        throw new Error(`@${workerName} is not eligible to use deep_status.`);
+      }
+      const policy = { ...DEFAULT_HIERARCHY_POLICY, ...swarm.hierarchy };
+      const allActive = Object.values(swarm.members).filter((m) => !m.killed);
+      const children = Object.values(swarm.members).filter((m) => m.tier === 'deep_worker' && m.parent === workerName);
+      const liveChildren = children.filter((m) => !m.killed);
+      return {
+        channel: deepChannelForParent(workerName),
+        activeCount: liveChildren.length,
+        maxPerParent: MAX_DEEP_WORKERS_PER_PARENT,
+        remainingParentSlots: Math.max(0, MAX_DEEP_WORKERS_PER_PARENT - liveChildren.length),
+        swarmActiveWorkers: allActive.length,
+        swarmMaxTotalWorkers: policy.maxTotalWorkers,
+        remainingSwarmSlots: Math.max(0, policy.maxTotalWorkers - allActive.length),
+        deepWorkers: children.map((m) => ({
+          name: m.name,
+          role: m.role,
+          focus: m.focus,
+          model: m.model,
+          effort: m.effort,
+          status: m.status,
+          killed: m.killed,
+          sandbox: m.sandbox,
+          workspaceMode: m.workspaceMode,
+          branchName: m.branchName,
+          steps: m.steps,
+          contextUsed: m.tokenUsage?.contextUsed ?? m.tokenUsage?.total ?? 0,
+          contextMax: m.tokenUsage?.contextMax ?? null,
+          activity: m.activity,
+          error: m.error,
+        })),
+      };
+    }
+
     if (toolName === 'swarm_post') {
       const text = String(args.text ?? '').trim();
       if (!text) throw new Error('text is required');
-      let channel = args.group_only ? member.group ?? undefined : undefined;
-      if (overseer) {
+      let channel = isDeep ? deepPrivateChannel : args.group_only ? member.group ?? undefined : undefined;
+      if (isDeep) {
+        channel = deepPrivateChannel;
+      } else if (overseer) {
         channel = textField.parse(args.channel ?? 'overseer');
       } else if (hierarchical) {
         channel = teamChannel;
@@ -4437,23 +5238,27 @@ export class SwarmOrchestrator extends EventEmitter {
         : typeof args.max_chars_per_message === 'number' && Number.isFinite(args.max_chars_per_message)
           ? Math.max(1, Math.min(24000, Math.floor(args.max_chars_per_message))) : 3000;
       const sinceSeq =
-        typeof args.since_seq === 'number' ? args.since_seq : hierarchical ? 0 : Math.max(0, member.lastReadSeq);
+        typeof args.since_seq === 'number' ? args.since_seq : (hierarchical || isDeep) ? 0 : Math.max(0, member.lastReadSeq);
       const limit = typeof args.limit === 'number' ? Math.max(1, Math.min(args.limit, 100)) : 30;
-      const explicitGroup = overseer ? textField.parse(args.channel)
+      const explicitGroup = isDeep ? deepPrivateChannel
+        : overseer ? textField.parse(args.channel)
         : hierarchical ? leadsScope ? 'leads' : teamChannel
         : typeof args.group === 'string' && args.group.trim()
           ? args.group.trim().toLowerCase().replace(/^#/, '')
           : undefined;
-      const allGroups = !hierarchical && Boolean(args.all_groups);
-      const msgs = this.store.getMessages(swarmId, {
+      const allGroups = !hierarchical && !isDeep && Boolean(args.all_groups);
+      const rawMsgs = this.store.getMessages(swarmId, {
         sinceSeq,
         limit,
         channel: explicitGroup,
-        forMember: !hierarchical && (allGroups || explicitGroup) ? undefined : member,
-        channels: !hierarchical && (allGroups || explicitGroup) ? ['main', ...Object.keys(swarm.groups)] : undefined,
+        forMember: isDeep ? channelIdentity(member) : !hierarchical && (allGroups || explicitGroup) ? undefined : member,
+        channels: !isDeep && !hierarchical && (allGroups || explicitGroup) ? ['main', ...Object.keys(swarm.groups)] : undefined,
       });
+      const msgs = isDeep || overseer || isDeepChannel(explicitGroup)
+        ? rawMsgs
+        : rawMsgs.filter((m) => !isDeepChannel(m.channel));
       const head = this.store.getHeadSeq(swarmId);
-      if (!explicitGroup || hierarchical) {
+      if (!explicitGroup || hierarchical || isDeep) {
         member.lastReadSeq = Math.max(member.lastReadSeq, head);
         this.store.upsertMember(swarmId, member);
       }
@@ -4478,12 +5283,39 @@ export class SwarmOrchestrator extends EventEmitter {
     }
 
     if (toolName === 'swarm_status' || toolName === 'overseer_list_teams') {
+      if (isDeep) {
+        const head = this.store.getHeadSeq(swarmId);
+        const unitMembers = Object.values(swarm.members).filter((m) =>
+          m.name === member.parent || (m.tier === 'deep_worker' && m.parent === member.parent),
+        );
+        return {
+          title: swarm.title,
+          head,
+          channel: deepPrivateChannel,
+          addressing: `Mention @${member.parent} or sibling deep-workers inside #${deepPrivateChannel}.`,
+          members: unitMembers.map((m) => ({
+            runtime: m.runtime ?? 'codex',
+            tier: getMemberTier(m),
+            parent: m.parent,
+            name: m.name,
+            role: m.role,
+            focus: m.focus,
+            model: m.model,
+            effort: m.effort,
+            status: m.status,
+            branchName: m.branchName,
+            activity: m.activity,
+          })),
+        };
+      }
       const filterGroup =
         typeof args.group === 'string' && args.group.trim()
           ? args.group.trim().toLowerCase().replace(/^#/, '')
           : null;
-      const allMembers = Object.values(swarm.members).filter((m) =>
-        !hierarchical || overseer || (leadsScope ? m.tier === 'sub_orchestrator' : m.group === member.group));
+      const allMembers = Object.values(swarm.members).filter((m) => {
+        if (m.tier === 'deep_worker') return overseer || m.parent === workerName;
+        return !hierarchical || overseer || (leadsScope ? m.tier === 'sub_orchestrator' : m.group === member.group);
+      });
 
       const filteredMembers = filterGroup && !hierarchical
         ? allMembers.filter((m) => (m.group ?? '').toLowerCase() === filterGroup)
@@ -4499,7 +5331,7 @@ export class SwarmOrchestrator extends EventEmitter {
           label: g.label,
           description: g.description,
           members: allMembers
-            .filter((m) => !m.killed && m.group === g.id)
+            .filter((m) => !m.killed && m.tier !== 'deep_worker' && m.group === g.id)
             .map((m) => ({ name: m.name, focus: m.focus, status: m.status, model: m.model })),
         }));
       return {
@@ -4531,9 +5363,10 @@ export class SwarmOrchestrator extends EventEmitter {
       };
     }
 
-    if (toolName === 'swarm_ask_coordinator' || toolName === 'swarm_ask_lead') {
-      const recipient = toolName === 'swarm_ask_lead' ? member.parent ?? 'coordinator' : 'coordinator';
-      const channel = !hierarchical ? undefined : lead ? 'leads' : teamChannel;
+    if (toolName === 'swarm_ask_coordinator' || toolName === 'swarm_ask_lead' || toolName === 'swarm_ask_parent') {
+      const recipient = toolName === 'swarm_ask_lead' || toolName === 'swarm_ask_parent'
+        ? member.parent ?? 'coordinator' : 'coordinator';
+      const channel = isDeep ? deepPrivateChannel : !hierarchical ? undefined : lead ? 'leads' : teamChannel;
       const question = textField.parse(args.question);
       const options = Array.isArray(args.options)
         ? (args.options as unknown[]).map((o) => String(o)).filter(Boolean)
@@ -4556,11 +5389,15 @@ export class SwarmOrchestrator extends EventEmitter {
   private alertLead(swarmId: string, member: SwarmMember, text: string, existing?: BoardMessage): void {
     const swarm = this.requireSwarm(swarmId);
     const lead = member.parent && member.parent !== 'coordinator' ? swarm.members[member.parent] : null;
-    if (!lead || lead.killed || !member.group || lead.group !== member.group) return;
+    const isDeep = member.tier === 'deep_worker';
+    if (!lead || lead.killed) return;
+    if (!isDeep && (!member.group || lead.group !== member.group)) return;
+    const channel = isDeep ? deepChannelForParent(lead.name) : member.group!;
     const post = existing ?? this.store.appendMessage(swarmId, 'system', `@${lead.name} ${text}`, 'system', {
-      channel: member.group,
+      channel,
     });
-    const prompt = `Team update (#${post.seq} in #${member.group} from @${post.agent}):\n${post.text}`;
+    const label = isDeep ? 'Deep-worker update' : 'Team update';
+    const prompt = `${label} (#${post.seq} in #${channel} from @${post.agent}):\n${post.text}`;
     void this.deliverMessageToWorker(swarmId, lead, prompt, post.seq).catch(() => {
       this.notifyWaiters('worker_errored', swarmId, lead.name);
     });
@@ -4830,14 +5667,16 @@ export class SwarmOrchestrator extends EventEmitter {
         });
         const parentName = member.parent && member.parent !== 'coordinator' ? member.parent : null;
         const liveLead = parentName ? swarm.members[parentName] : null;
+        const isDeep = member.tier === 'deep_worker';
         const encapsulatedByLead = Boolean(
-          liveLead && !liveLead.killed && liveLead.status !== 'errored' && member.group && liveLead.group === member.group,
+          liveLead && !liveLead.killed && liveLead.status !== 'errored' &&
+          (isDeep || (member.group && liveLead.group === member.group)),
         );
         if (encapsulatedByLead) {
           this.alertLead(
             located.swarmId,
             member,
-            `@${member.name} failed${member.errorKind === 'quota' ? ' [quota/rate-limit]' : ''}: ${member.error}. Handle recovery or escalate to @coordinator on #leads.`,
+            `@${member.name} failed${member.errorKind === 'quota' ? ' [quota/rate-limit]' : ''}: ${member.error}. ${isDeep ? 'Handle recovery or retry with deep_control.' : 'Handle recovery or escalate to @coordinator on #leads.'}`,
           );
         } else {
           this.store.appendMessage(
@@ -4885,7 +5724,7 @@ export class SwarmOrchestrator extends EventEmitter {
         if (verifyFailureNote) {
           const recipient = member.tier === 'sub_orchestrator' ? 'coordinator' : parent ?? 'coordinator';
           const post = this.store.appendMessage(swarm.id, member.name, `@${recipient} ${verifyFailureNote}`, 'system', {
-            channel: isSwarmHierarchical(swarm) ? reportingChannel(member) : undefined,
+            channel: memberReportingChannel(swarm, member),
           });
           if (parent && recipient === parent) {
             this.alertLead(swarm.id, member, verifyFailureNote, post);
@@ -4898,7 +5737,7 @@ export class SwarmOrchestrator extends EventEmitter {
               : member.lastAssistantMessage;
           const recipient = member.tier === 'sub_orchestrator' ? 'coordinator' : parent ?? 'coordinator';
           const post = this.store.appendMessage(swarm.id, member.name, `@${recipient} ${snippet}`, 'post', {
-            channel: isSwarmHierarchical(swarm) ? reportingChannel(member) : undefined,
+            channel: memberReportingChannel(swarm, member),
           });
           if (parent && recipient === parent) {
             this.alertLead(swarm.id, member, snippet, post);
@@ -4914,7 +5753,8 @@ export class SwarmOrchestrator extends EventEmitter {
             member.errorKind = QUOTA_RE.test(eMsg) ? 'quota' : 'error';
             this.store.upsertMember(located.swarmId, member, { immediate: true });
             const liveLead = parent ? swarm.members[parent] : null;
-            if (liveLead && !liveLead.killed && liveLead.status !== 'errored' && member.group && liveLead.group === member.group) {
+            const isDeepChild = member.tier === 'deep_worker';
+            if (liveLead && !liveLead.killed && liveLead.status !== 'errored' && (isDeepChild || (member.group && liveLead.group === member.group))) {
               this.alertLead(swarm.id, member, `@${member.name} could not start the queued turn: ${eMsg}`);
             } else {
               this.alertLead(swarm.id, member, `@${member.name} could not start the queued turn: ${eMsg}`);
@@ -4937,13 +5777,18 @@ export class SwarmOrchestrator extends EventEmitter {
           });
         }
         if (status === 'completed' && parent && !mentionedLead) {
-          const children = Object.values(swarm.members).filter((m) => !m.killed && m.parent === parent);
-          if (children.every((m) => m.status === 'waiting' || m.status === 'errored')) {
-            this.alertLead(swarm.id, member,
-              `All ${children.length} worker(s) in #${member.group} are now idle (latest: @${member.name} finished). Review outputs and update @coordinator on #leads.`);
+          const isDeepChild = member.tier === 'deep_worker';
+          const children = Object.values(swarm.members).filter((m) =>
+            !m.killed && m.parent === parent && (isDeepChild ? m.tier === 'deep_worker' : m.tier !== 'deep_worker'),
+          );
+          if (children.length > 0 && children.every((m) => m.status === 'waiting' || m.status === 'errored')) {
+            const summaryMsg = isDeepChild
+              ? `All ${children.length} deep-worker(s) in #${deepChannelForParent(parent)} are now idle (latest: @${member.name} finished). Review their results and continue your work.`
+              : `All ${children.length} worker(s) in #${member.group} are now idle (latest: @${member.name} finished). Review outputs and update @coordinator on #leads.`;
+            this.alertLead(swarm.id, member, summaryMsg);
           }
         }
-        this.notifyWaiters('worker_completed', swarm.id, member.name);
+        this.notifyWaiters(member.tier === 'deep_worker' ? 'all_idle' : 'worker_completed', swarm.id, member.name);
       };
 
       let retryingGate = false;

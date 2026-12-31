@@ -76,6 +76,9 @@ export interface RuntimeForkOrResumeOptions {
   approvalPolicy?: 'never' | 'on-request' | 'untrusted';
   approvalsReviewer?: 'user' | 'auto_review';
   excludeTurns?: boolean;
+  config?: Record<string, unknown>;
+  nodePath?: string;
+  workerBridge?: RuntimeStartThreadOptions['workerBridge'];
 }
 
 /**

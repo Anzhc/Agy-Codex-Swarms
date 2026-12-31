@@ -7,7 +7,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { inferMimeType } from './board-store.js';
-import { locateAgyBinary } from './agy-locator.js';
+import { getAgyProbeDiagnostics, locateAgyBinary, locateAgyBinaryAsync } from './agy-locator.js';
 import { DEFAULT_GEMINI_MODELS, workerEnv } from './runtime-adapter.js';
 import type {
   RuntimeForkOrResumeOptions, RuntimeImageInput, RuntimeNotification, RuntimeStartThreadOptions,
@@ -580,6 +580,23 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
     return this.opts.binaryInfo ?? locateAgyBinary(forceRefresh);
   }
 
+  getProbeDiagnostics() {
+    return this.opts.binaryInfo ? [] : getAgyProbeDiagnostics();
+  }
+
+  async recheckBinary(): Promise<{ info: RuntimeBinaryInfo; models: CodexModelInfo[] }> {
+    const info = this.opts.binaryInfo ?? await locateAgyBinaryAsync(true);
+    if (!info.available || !info.path) {
+      this.started = false;
+      return { info, models: this.models };
+    }
+    this.started = true;
+    await this.refreshModels().catch(() => {
+      // Discovery is optional. Older CLIs may not implement the models command.
+    });
+    return { info, models: this.models };
+  }
+
   isConnected() {
     return this.started && this.getBinaryInfo().available;
   }
@@ -587,7 +604,11 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
   async ensureStarted() {
     if (this.starting) return this.starting;
     if (this.isConnected()) return;
-    const info = this.getBinaryInfo();
+    let info = this.getBinaryInfo();
+    if ((!info.available || !info.path) && !this.opts.binaryInfo) {
+      // Automatically re-probe once asynchronously so a transient startup miss recovers seamlessly.
+      info = await locateAgyBinaryAsync(true);
+    }
     if (!info.available || !info.path) {
       throw new Error(info.error || 'Install the Antigravity CLI (agy), sign in with Google, or set AGY_BIN.');
     }
@@ -692,8 +713,9 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
     const prev = this.threads.get(threadId);
     if (prev?.activeTurnId) throw new Error('Cannot resume an active Gemini thread');
     const bridge = opts.workerBridge ?? prev?.workerBridge;
+    const existingSessionId = prev?.sessionId ?? (threadId.startsWith('agy-') ? null : threadId);
     const st: AgyThreadState = {
-      threadId, sessionId: prev?.sessionId ?? (threadId.startsWith('agy-') ? null : threadId),
+      threadId, sessionId: existingSessionId,
       model: opts.model ?? prev?.model ?? DEFAULT_GEMINI_MODELS[0].id,
       effort: prev?.effort, cwd: opts.cwd ?? prev?.cwd ?? process.cwd(),
       sandbox: opts.sandbox ?? prev?.sandbox ?? 'workspace-write',
@@ -704,7 +726,7 @@ export class AgyCliClient extends EventEmitter implements WorkerRuntimeAdapter {
       workerBridge: bridge, activeProc: null, acpSession: null, activeTurnId: null,
       acpMode: prev?.acpMode ?? !this.opts.preferStreamJson,
       mcpConfigPath: bridge?.mcpConfigPath ?? null, tempMcpConfig: false,
-      instructionsSent: false, interrupted: false,
+      instructionsSent: Boolean(prev?.instructionsSent || existingSessionId), interrupted: false,
       committedUsage: prev?.committedUsage ?? null,
       lastContextUsed: prev?.lastContextUsed ?? 0,
       contextWindow: prev?.contextWindow,

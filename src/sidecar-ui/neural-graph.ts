@@ -217,6 +217,36 @@ interface NeuralSpring {
   rest: number;
   k: number;
   kind: 'hierarchy' | 'overseer' | 'ghost' | 'message';
+  weight?: number;
+}
+
+interface SpatialHashWorkspace {
+  head: Map<number, number>;
+  next: Int32Array;
+  cellX: Int32Array;
+  cellY: Int32Array;
+}
+
+interface CachedTeamHull {
+  teamId: string;
+  cx: number;
+  cy: number;
+  maxR: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  hullPolygon: Point2D[];
+  hub: NeuralBody | null;
+  allKilled: boolean;
+  memberCount: number;
+}
+
+interface PreviousGraphLayout {
+  teamAnchors: Map<string, Point2D>;
+  teamFootprints: Map<string, number>;
+  teamCollapsed: Map<string, boolean>;
+  memberLocalOffsets: Map<string, Point2D>;
 }
 
 interface TeamHeaderHit {
@@ -247,7 +277,7 @@ interface ResolvedTheme {
   mono: string;
 }
 
-const MAX_VELOCITY = 14;
+const MAX_VELOCITY = 7.5;
 const GOLDEN_ANGLE = 2.399963229728653;
 const DRAG_THRESHOLD_PX = 4;
 const TASK_CARD_W = 268;
@@ -255,6 +285,11 @@ const TASK_COLLAPSED_W = 194;
 const TASK_COLLAPSED_H = 30;
 const TASK_TITLE_LINE_H = 16.5;
 const TASK_BODY_LINE_H = 16;
+
+// Precomputed 6-petal unit circle angles for single-stroke Codex blossom rendering
+const CODEX_PETAL_ANGLES = Array.from({ length: 6 }, (_, i) => (i * Math.PI) / 3);
+const CODEX_PETAL_COS = CODEX_PETAL_ANGLES.map((a) => Math.cos(a));
+const CODEX_PETAL_SIN = CODEX_PETAL_ANGLES.map((a) => Math.sin(a));
 
 // ============================================================================
 // Pure geometry & color helpers (exported for unit testing)
@@ -414,7 +449,10 @@ export function teamRuntimeMix(runtimes: Iterable<WorkerRuntime>): TeamRuntimeMi
 
 export function messagePullStrength(weightedExchanges: number): number {
   if (!Number.isFinite(weightedExchanges) || weightedExchanges <= 0) return 0;
-  return Math.min(0.022, 0.0045 + Math.log1p(weightedExchanges) * 0.0048);
+  // Soft Obsidian-like pull for casual 1-3 message exchanges, ramping nonlinearly
+  // so heavily collaborating pairs still cluster tightly up to the 0.022 cap.
+  const norm = Math.min(1, Math.log1p(weightedExchanges) / Math.log1p(42));
+  return Math.min(0.022, 0.0008 + 0.0212 * Math.pow(norm, 1.8));
 }
 
 export function nodeRadiusFor(
@@ -448,6 +486,12 @@ export function nodeRadiusFor(
     }
     return Math.min(25, 19.5 + liveBoost + Math.log1p(score) * 1.25);
   }
+  if (spec.tier === 'deep_worker') {
+    if (isKilled) {
+      return Math.min(8.5, 6.5 + Math.log1p(score) * 0.4);
+    }
+    return Math.min(12.5, 8.5 + liveBoost * 0.7 + Math.log1p(score) * 0.9);
+  }
   if (spec.tier === 'overseer') {
     if (isKilled) {
       return Math.min(14.5, 11.5 + Math.log1p(score) * 0.55);
@@ -470,6 +514,10 @@ export interface FilledDiscSlotSpec {
   footprintR: number;
   /** Higher weight pulls a team closer to the inner-mid disc (active/working/exchanging teams). */
   activityWeight?: number;
+  /** True when every member of this team is killed/retired (keeps team detached from center). */
+  killedOnly?: boolean;
+  /** Optional minimum radial distance from @coordinator at (0, 0). */
+  minOriginR?: number;
 }
 
 export interface FilledDiscEdgeSpec {
@@ -526,13 +574,13 @@ export function teamFootprintRadius(
   collapsed: boolean,
   killedCount = 0,
 ): number {
-  if (collapsed) return 46;
+  if (collapsed) return 48;
   const total = Math.max(1, memberCount);
   const killed = Math.max(0, Math.min(total, killedCount));
   const live = total - killed;
   // Compact killed nodes (~9.5-11.5px radius, snug crescent pitch) take ~36% of a live node's area
   const effectiveMembers = live + killed * 0.36;
-  return Math.max(48, 22 + Math.sqrt(Math.max(0.5, effectiveMembers)) * 32);
+  return Math.max(52, 26 + Math.sqrt(Math.max(0.5, effectiveMembers)) * 34);
 }
 
 export function computeTeamRingAnchors(
@@ -667,9 +715,17 @@ export function computeFilledDiscAnchors(
     const r = Math.max(46, s.footprintR);
     const coop = totalCoop.get(s.id) ?? 0;
     const score = (s.activityWeight ?? 0) + coop * 1.4;
-    return { id: s.id, r, score };
+    const killedOnly = Boolean(s.killedOnly);
+    const minOriginR = Math.max(centerClearance + r, s.minOriginR ?? 0);
+    return { id: s.id, r, score, killedOnly, minOriginR };
   });
-  scored.sort((a, b) => b.score - a.score || b.r - a.r || a.id.localeCompare(b.id));
+  scored.sort(
+    (a, b) =>
+      Number(a.killedOnly) - Number(b.killedOnly) ||
+      b.score - a.score ||
+      b.r - a.r ||
+      a.id.localeCompare(b.id),
+  );
 
   interface PlacedCircle {
     id: string;
@@ -677,6 +733,8 @@ export function computeFilledDiscAnchors(
     y: number;
     r: number;
     priorityNorm: number;
+    killedOnly: boolean;
+    minOriginR: number;
   }
 
   const placed: PlacedCircle[] = [];
@@ -714,13 +772,15 @@ export function computeFilledDiscAnchors(
       const prev = prevAnchors?.get(s.id);
       const usePrev = prev && Math.hypot(prev.x, prev.y) > 1;
       const ang = usePrev ? Math.atan2(prev.y, prev.x) : midAngle;
-      const dist = Math.max(centerClearance + s.r, compactRingR);
+      const dist = Math.max(s.minOriginR, compactRingR);
       const node: PlacedCircle = {
         id: s.id,
         x: Math.cos(ang) * dist,
         y: Math.sin(ang) * dist,
         r: s.r,
         priorityNorm: n > 1 ? 1 - idx / (n - 1) : 1,
+        killedOnly: s.killedOnly,
+        minOriginR: s.minOriginR,
       };
       placed.push(node);
       placedById.set(node.id, node);
@@ -728,10 +788,10 @@ export function computeFilledDiscAnchors(
     });
   } else {
     // Phase A: Activity-ordered filled-disc packing with golden-angle spread & cooperation angular attraction
-    const numRays = n > 24 ? 64 : 48;
+    const numRays = n > 48 ? 36 : 48;
     for (let i = 0; i < n; i++) {
       const s = scored[i];
-      const minR = centerClearance + s.r;
+      const minR = s.minOriginR;
       const prev = prevAnchors?.get(s.id);
       const hasPrev = Boolean(prev && Math.hypot(prev.x, prev.y) > 1);
       const goldenAngle = -Math.PI / 2 + i * GOLDEN_ANGLE;
@@ -773,6 +833,8 @@ export function computeFilledDiscAnchors(
           y: Math.sin(prefAngle) * minR,
           r: s.r,
           priorityNorm: 1,
+          killedOnly: s.killedOnly,
+          minOriginR: s.minOriginR,
         };
         placed.push(node);
         placedById.set(node.id, node);
@@ -821,6 +883,8 @@ export function computeFilledDiscAnchors(
         y: bestY,
         r: s.r,
         priorityNorm: n > 1 ? 1 - i / (n - 1) : 1,
+        killedOnly: s.killedOnly,
+        minOriginR: s.minOriginR,
       };
       placed.push(node);
       placedById.set(node.id, node);
@@ -836,14 +900,19 @@ export function computeFilledDiscAnchors(
     })
     .filter((v): v is { a: PlacedCircle; b: PlacedCircle; weight: number } => Boolean(v));
 
-  const effectiveRelax = n <= 5 ? Math.min(28, relaxIterations) : relaxIterations;
+  const effectiveRelax =
+    n <= 5
+      ? Math.min(28, relaxIterations)
+      : n > 50
+        ? Math.min(44, relaxIterations)
+        : relaxIterations;
   for (let iter = 0; iter < effectiveRelax; iter++) {
     const cool = 1 - (iter / Math.max(1, effectiveRelax)) * 0.48;
 
-    // 1. Gentle radial gravity toward (0, 0) keeps the disc round and active teams inner-mid
+    // 1. Gentle radial gravity toward (0, 0) keeps active teams inner-mid while killed-only teams stay gently outside
     for (let i = 0; i < placed.length; i++) {
       const p = placed[i];
-      const radPull = (0.016 + p.priorityNorm * 0.014) * cool;
+      const radPull = (p.killedOnly ? 0.004 : 0.016 + p.priorityNorm * 0.014) * cool;
       p.x -= p.x * radPull;
       p.y -= p.y * radPull;
     }
@@ -867,14 +936,16 @@ export function computeFilledDiscAnchors(
       }
     }
 
-    // 3. Pairwise circle non-overlap projection
+    // 3. Pairwise circle non-overlap projection (with AABB fast reject)
     for (let i = 0; i < placed.length; i++) {
       const a = placed[i];
       for (let j = i + 1; j < placed.length; j++) {
         const b = placed[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
         const minSep = a.r + b.r + gap;
+        let dx = b.x - a.x;
+        if (dx >= minSep || dx <= -minSep) continue;
+        let dy = b.y - a.y;
+        if (dy >= minSep || dy <= -minSep) continue;
         const distSq = dx * dx + dy * dy;
         if (distSq < minSep * minSep) {
           let d = Math.sqrt(distSq);
@@ -895,10 +966,10 @@ export function computeFilledDiscAnchors(
       }
     }
 
-    // 4. Keep clean central clearance around @coordinator at (0, 0)
+    // 4. Keep clean central clearance around @coordinator at (0, 0) & archive clearance for killed-only teams
     for (let i = 0; i < placed.length; i++) {
       const p = placed[i];
-      const minOrigin = centerClearance + p.r;
+      const minOrigin = p.minOriginR;
       const dist = Math.hypot(p.x, p.y);
       if (dist < minOrigin) {
         if (dist < 0.001) {
@@ -921,9 +992,11 @@ export function computeFilledDiscAnchors(
       const a = placed[i];
       for (let j = i + 1; j < placed.length; j++) {
         const b = placed[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
         const minSep = a.r + b.r + gap;
+        let dx = b.x - a.x;
+        if (dx >= minSep || dx <= -minSep) continue;
+        let dy = b.y - a.y;
+        if (dy >= minSep || dy <= -minSep) continue;
         const distSq = dx * dx + dy * dy;
         if (distSq < minSep * minSep - 0.01) {
           anyOverlap = true;
@@ -943,7 +1016,7 @@ export function computeFilledDiscAnchors(
           b.y += uy * shift;
         }
       }
-      const minOrigin = centerClearance + a.r;
+      const minOrigin = a.minOriginR;
       const dist = Math.hypot(a.x, a.y);
       if (dist < minOrigin - 0.01) {
         anyOverlap = true;
@@ -1090,11 +1163,11 @@ export function computeTeamMemberOffsets(
     if (talkW > 0) {
       gap = a.killed && b.killed ? 10.5 : a.killed || b.killed ? 13.5 : 16;
     } else if (a.killed && b.killed) {
-      gap = 13.5;
+      gap = 16.5;
     } else if (a.killed || b.killed) {
-      gap = 19.5;
+      gap = 22.5;
     } else {
-      gap = 25;
+      gap = 28;
     }
     if (explicitSpacing !== null) {
       return Math.max(gap, explicitSpacing - (a.r + b.r));
@@ -1880,8 +1953,31 @@ export function resolveTeamHeaderPlacements(
           { slot: 'bottom-inset', x: h.cx, y: h.cy + rRim * 0.72 },
         ];
 
+    const hcx = h.cx * z + camera.x;
+    const hcy = h.cy * z + camera.y;
     const sw = h.pillW * z;
     const sh = h.pillH * z;
+    const searchR = (h.hullR + h.pillW + h.pillH + 36) * z;
+    const minSX = hcx - searchR;
+    const maxSX = hcx + searchR;
+    const minSY = hcy - searchR;
+    const maxSY = hcy + searchR;
+
+    const localIcons: Rect2D[] = [];
+    for (let k = 0; k < iconRects.length; k++) {
+      const ir = iconRects[k];
+      if (ir.x + ir.w >= minSX && ir.x <= maxSX && ir.y + ir.h >= minSY && ir.y <= maxSY) {
+        localIcons.push(ir);
+      }
+    }
+    const localPlaced: Rect2D[] = [];
+    for (let p = 0; p < placedRects.length; p++) {
+      const pr = placedRects[p];
+      if (pr.x + pr.w >= minSX && pr.x <= maxSX && pr.y + pr.h >= minSY && pr.y <= maxSY) {
+        localPlaced.push(pr);
+      }
+    }
+
     let bestCand = candidates[0];
     let bestRect: Rect2D = {
       x: bestCand.x * z + camera.x - sw / 2 - 2,
@@ -1898,12 +1994,12 @@ export function resolveTeamHeaderPlacements(
       const rect: Rect2D = { x: sx - sw / 2 - 2, y: sy - sh / 2 - 2, w: sw + 4, h: sh + 4 };
 
       let penalty = 0;
-      for (let p = 0; p < placedRects.length; p++) {
-        const area = rectOverlapArea(rect, placedRects[p]);
+      for (let p = 0; p < localPlaced.length; p++) {
+        const area = rectOverlapArea(rect, localPlaced[p]);
         if (area > 0) penalty += area * 5 + 120;
       }
-      for (let k = 0; k < iconRects.length; k++) {
-        const area = rectOverlapArea(rect, iconRects[k]);
+      for (let k = 0; k < localIcons.length; k++) {
+        const area = rectOverlapArea(rect, localIcons[k]);
         if (area > 0) penalty += area * 2.2 + 45;
       }
 
@@ -1962,20 +2058,283 @@ interface ReconciledNodeGraph {
   springs: NeuralSpring[];
   messageSprings: NeuralSpring[];
   talkingPairs: Map<string, number>;
+  talkAdj: Map<string, Map<string, number>>;
   teamCoopPairs: TeamCoopPair[];
   teamCoopKeys: Set<string>;
+  teamCoopAdj: Map<string, Set<string>>;
   teamAnchors: Map<string, Point2D>;
   slotFootprintMap: Map<string, number>;
+  teamCollapsedMap: Map<string, boolean>;
+  memberLocalOffsets: Map<string, Point2D>;
   discOuterR: number;
   exchangeTotal: number;
+  activeSpringWeightTotal: number;
   newBodiesCount: number;
   maxAnchorShift: number;
+}
+
+function isKilledSpec(spec: Pick<NeuralNodeSpec, 'killed' | 'status'>): boolean {
+  return spec.killed || spec.status === 'killed';
+}
+
+function createSpatialHashWorkspace(): SpatialHashWorkspace {
+  return {
+    head: new Map<number, number>(),
+    next: new Int32Array(0),
+    cellX: new Int32Array(0),
+    cellY: new Int32Array(0),
+  };
+}
+
+function placeIncrementalDiscAnchors(
+  slots: FilledDiscSlotSpec[],
+  edges: FilledDiscEdgeSpec[],
+  prevAnchors: Map<string, Point2D>,
+  prevFootprints: Map<string, number>,
+  prevCollapsed: Map<string, boolean>,
+  curCollapsed: Map<string, boolean>,
+  gap: number,
+  centerClearance: number,
+): FilledDiscResult {
+  const anchors = new Map<string, Point2D>();
+  if (slots.length === 0) return { outerR: 0, anchors };
+
+  // Fast path: if every slot already has a stable anchor, unchanged collapse state, and stable footprint,
+  // reuse all team anchors verbatim so live messages / clicks NEVER jolt the graph!
+  let allStable = true;
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    if (!prevAnchors.has(s.id)) {
+      allStable = false;
+      break;
+    }
+    if ((prevCollapsed.get(s.id) ?? false) !== (curCollapsed.get(s.id) ?? false)) {
+      allStable = false;
+      break;
+    }
+    const prevR = prevFootprints.get(s.id);
+    if (prevR === undefined) {
+      allStable = false;
+      break;
+    }
+    const delta = s.footprintR - prevR;
+    if (delta > Math.max(24, prevR * 0.28) || delta < -Math.max(36, prevR * 0.45)) {
+      allStable = false;
+      break;
+    }
+  }
+
+  if (allStable) {
+    let outerR = 0;
+    for (let i = 0; i < slots.length; i++) {
+      const s = slots[i];
+      const pt = prevAnchors.get(s.id)!;
+      anchors.set(s.id, { x: pt.x, y: pt.y });
+      const ext = Math.hypot(pt.x, pt.y) + Math.max(46, s.footprintR);
+      if (ext > outerR) outerR = ext;
+    }
+    return { outerR, anchors };
+  }
+
+  // Incremental placement: keep existing settled teams pinned and place ONLY newly added teams
+  // into clear open slots; gently resolve local overlaps if a team expanded/grew.
+  const adj = new Map<string, Map<string, number>>();
+  for (const e of edges) {
+    if (!e || e.from === e.to || !Number.isFinite(e.weight) || e.weight <= 0) continue;
+    let ma = adj.get(e.from);
+    if (!ma) {
+      ma = new Map();
+      adj.set(e.from, ma);
+    }
+    ma.set(e.to, (ma.get(e.to) ?? 0) + e.weight);
+    let mb = adj.get(e.to);
+    if (!mb) {
+      mb = new Map();
+      adj.set(e.to, mb);
+    }
+    mb.set(e.from, (mb.get(e.from) ?? 0) + e.weight);
+  }
+
+  interface IncCircle {
+    id: string;
+    x: number;
+    y: number;
+    r: number;
+    minOriginR: number;
+    pinned: boolean;
+  }
+
+  const placed: IncCircle[] = [];
+  const placedById = new Map<string, IncCircle>();
+  const newSlots: FilledDiscSlotSpec[] = [];
+  let anyChanged = false;
+
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    const r = Math.max(46, s.footprintR);
+    const minOriginR = Math.max(centerClearance + r, s.minOriginR ?? 0);
+    const prev = prevAnchors.get(s.id);
+    if (prev) {
+      const prevR = prevFootprints.get(s.id) ?? r;
+      const collapsedChanged = (prevCollapsed.get(s.id) ?? false) !== (curCollapsed.get(s.id) ?? false);
+      const grew = r - prevR > Math.max(24, prevR * 0.28);
+      if (collapsedChanged || grew) anyChanged = true;
+      const node: IncCircle = {
+        id: s.id,
+        x: prev.x,
+        y: prev.y,
+        r,
+        minOriginR,
+        pinned: !(collapsedChanged || grew),
+      };
+      placed.push(node);
+      placedById.set(s.id, node);
+    } else {
+      newSlots.push(s);
+    }
+  }
+
+  // Place newly added teams cleanly around existing settled teams
+  if (newSlots.length > 0) {
+    anyChanged = true;
+    newSlots.sort(
+      (a, b) =>
+        Number(Boolean(a.killedOnly)) - Number(Boolean(b.killedOnly)) ||
+        (b.activityWeight ?? 0) - (a.activityWeight ?? 0) ||
+        a.id.localeCompare(b.id),
+    );
+    const numRays = 36;
+    for (let i = 0; i < newSlots.length; i++) {
+      const s = newSlots[i];
+      const r = Math.max(46, s.footprintR);
+      const minR = Math.max(centerClearance + r, s.minOriginR ?? 0);
+      const goldenAngle = -Math.PI / 2 + (placed.length + i) * GOLDEN_ANGLE;
+
+      const coopPeers: Array<{ p: IncCircle; w: number }> = [];
+      let totalW = 0;
+      const nbrs = adj.get(s.id);
+      if (nbrs) {
+        for (const [peerId, w] of nbrs.entries()) {
+          const pp = placedById.get(peerId);
+          if (pp) {
+            coopPeers.push({ p: pp, w });
+            totalW += w;
+          }
+        }
+      }
+
+      let prefAngle = goldenAngle;
+      if (coopPeers.length > 0) {
+        let sx = 0;
+        let sy = 0;
+        for (const cp of coopPeers) {
+          const ang = Math.atan2(cp.p.y, cp.p.x);
+          sx += Math.cos(ang) * cp.w;
+          sy += Math.sin(ang) * cp.w;
+        }
+        if (Math.hypot(sx, sy) > 0.001) prefAngle = Math.atan2(sy, sx);
+      }
+
+      let bestCost = Infinity;
+      let bestX = Math.cos(prefAngle) * minR;
+      let bestY = Math.sin(prefAngle) * minR;
+      for (let k = 0; k < numRays; k++) {
+        const theta = prefAngle + (k / numRays) * Math.PI * 2;
+        const ux = Math.cos(theta);
+        const uy = Math.sin(theta);
+        const rad = smallestValidRayRadius(ux, uy, r, minR, gap, placed);
+        const cx = ux * rad;
+        const cy = uy * rad;
+        let cost = rad + r * 0.3;
+        if (coopPeers.length > 0 && totalW > 0) {
+          let wDist = 0;
+          for (let c = 0; c < coopPeers.length; c++) {
+            wDist += Math.hypot(cx - coopPeers[c].p.x, cy - coopPeers[c].p.y) * coopPeers[c].w;
+          }
+          cost += (wDist / totalW) * 0.42;
+        }
+        if (cost < bestCost) {
+          bestCost = cost;
+          bestX = cx;
+          bestY = cy;
+        }
+      }
+
+      const node: IncCircle = { id: s.id, x: bestX, y: bestY, r, minOriginR: minR, pinned: false };
+      placed.push(node);
+      placedById.set(s.id, node);
+    }
+  }
+
+  // Only resolve actual overlaps involving newly added/expanded circles (leaving settled non-overlapping teams completely still!)
+  if (anyChanged) {
+    for (let pass = 0; pass < 14; pass++) {
+      let moved = false;
+      for (let i = 0; i < placed.length; i++) {
+        const a = placed[i];
+        for (let j = i + 1; j < placed.length; j++) {
+          const b = placed[j];
+          if (a.pinned && b.pinned) continue;
+          const minSep = a.r + b.r + gap;
+          let dx = b.x - a.x;
+          if (dx >= minSep || dx <= -minSep) continue;
+          let dy = b.y - a.y;
+          if (dy >= minSep || dy <= -minSep) continue;
+          const distSq = dx * dx + dy * dy;
+          if (distSq < minSep * minSep - 0.5) {
+            moved = true;
+            let d = Math.sqrt(distSq);
+            if (d < 0.001) {
+              const a0 = ((i * 37 + j * 19) % 360) * 0.0174533;
+              dx = Math.cos(a0);
+              dy = Math.sin(a0);
+              d = 1;
+            }
+            const overlap = minSep - d;
+            const ux = dx / d;
+            const uy = dy / d;
+            const wa = a.pinned ? 0.18 : b.pinned ? 0.82 : 0.5;
+            const wb = 1 - wa;
+            a.x -= ux * overlap * wa;
+            a.y -= uy * overlap * wa;
+            b.x += ux * overlap * wb;
+            b.y += uy * overlap * wb;
+          }
+        }
+        if (!a.pinned) {
+          const dist = Math.hypot(a.x, a.y);
+          if (dist < a.minOriginR - 0.5) {
+            moved = true;
+            if (dist < 0.001) {
+              const ang = -Math.PI / 2 + i * GOLDEN_ANGLE;
+              a.x = Math.cos(ang) * a.minOriginR;
+              a.y = Math.sin(ang) * a.minOriginR;
+            } else {
+              const scale = a.minOriginR / dist;
+              a.x *= scale;
+              a.y *= scale;
+            }
+          }
+        }
+      }
+      if (!moved) break;
+    }
+  }
+
+  let outerR = 0;
+  for (let i = 0; i < placed.length; i++) {
+    const p = placed[i];
+    anchors.set(p.id, { x: p.x, y: p.y });
+    const ext = Math.hypot(p.x, p.y) + p.r;
+    if (ext > outerR) outerR = ext;
+  }
+  return { outerR, anchors };
 }
 
 function reconcileNodeGraphState(
   data: NeuralGraphInput,
   bodiesMap: Map<string, NeuralBody>,
-  previousTeamAnchors?: Map<string, Point2D>,
+  prevLayout?: PreviousGraphLayout | null,
 ): ReconciledNodeGraph {
   const namedTeams = data.teams.filter((t) => t.id !== '');
   const nodeByIdSpec = new Map<string, NeuralNodeSpec>();
@@ -1990,9 +2349,10 @@ function reconcileNodeGraphState(
   let unassignedKilledCount = 0;
   for (const n of data.nodes) {
     if (n.tier === 'coordinator' || n.tier === 'overseer') continue;
+    const killed = isKilledSpec(n);
     if (n.kind === 'actor' && !n.teamId) {
       unassignedCount += 1;
-      if (n.killed || n.status === 'killed') unassignedKilledCount += 1;
+      if (killed) unassignedKilledCount += 1;
     }
     const tid = n.teamId || '';
     let st = teamNodeStats.get(tid);
@@ -2004,7 +2364,7 @@ function reconcileNodeGraphState(
     st.steps += Math.max(0, n.steps);
     st.exchanges += Math.max(0, n.exchanges ?? 0);
     st.total += 1;
-    if (n.killed || n.status === 'killed') st.killed += 1;
+    if (killed) st.killed += 1;
     else if (n.presentAtStep) st.active += 1;
   }
 
@@ -2071,50 +2431,129 @@ function reconcileNodeGraphState(
     weight: c.weight,
   }));
 
+  // Pre-build reusable adjacency structures once per reconciliation (eliminates per-frame Map/Set allocation!)
+  const talkAdj = new Map<string, Map<string, number>>();
+  for (const [key, tw] of talkingPairs.entries()) {
+    const sep = key.indexOf('\0');
+    if (sep <= 0) continue;
+    const u = key.slice(0, sep);
+    const v = key.slice(sep + 1);
+    let mu = talkAdj.get(u);
+    if (!mu) {
+      mu = new Map();
+      talkAdj.set(u, mu);
+    }
+    mu.set(v, tw);
+    let mv = talkAdj.get(v);
+    if (!mv) {
+      mv = new Map();
+      talkAdj.set(v, mv);
+    }
+    mv.set(u, tw);
+  }
+  const teamCoopAdj = new Map<string, Set<string>>();
+  for (const key of teamCoopKeys) {
+    const sep = key.indexOf('\0');
+    if (sep <= 0) continue;
+    const t1 = key.slice(0, sep);
+    const t2 = key.slice(sep + 1);
+    let s1 = teamCoopAdj.get(t1);
+    if (!s1) {
+      s1 = new Set();
+      teamCoopAdj.set(t1, s1);
+    }
+    s1.add(t2);
+    let s2 = teamCoopAdj.get(t2);
+    if (!s2) {
+      s2 = new Set();
+      teamCoopAdj.set(t2, s2);
+    }
+    s2.add(t1);
+  }
+
+  const DISC_GAP = 64;
+  const CENTER_CLEARANCE = 128;
+  const teamCollapsedMap = new Map<string, boolean>();
+
+  // Determine whether any live teams exist so killed-only teams stay clear of the active center
+  let hasAnyLiveTeam = false;
+  for (const tm of namedTeams) {
+    teamCollapsedMap.set(tm.id, tm.collapsed);
+    const st = teamNodeStats.get(tm.id);
+    const isLive =
+      tm.workingCount > 0 ||
+      tm.approvalCount > 0 ||
+      tm.errorCount > 0 ||
+      Boolean(st && st.active > 0);
+    if (isLive) hasAnyLiveTeam = true;
+  }
+  if (unassignedCount > unassignedKilledCount) hasAnyLiveTeam = true;
+
   const discSlots: FilledDiscSlotSpec[] = namedTeams.map((tm) => {
     const st = teamNodeStats.get(tm.id);
     const renderedTotal = st ? Math.max(tm.memberCount, st.total) : tm.memberCount;
     const killedCount = st ? st.killed : 0;
+    const isLive =
+      tm.workingCount > 0 ||
+      tm.approvalCount > 0 ||
+      tm.errorCount > 0 ||
+      Boolean(st && st.active > 0);
+    const killedOnly = !isLive && (killedCount > 0 || (st ? st.total > 0 : tm.pastCount > 0));
     const liveActivity =
       tm.workingCount * 16 +
       tm.approvalCount * 14 +
       tm.errorCount * 8 +
-      (st ? Math.min(20, st.active * 4.5) : 0) +
+      (st ? Math.min(24, st.active * 4.5) : 0) +
       (tm.targetedNow ? 14 : 0);
     const historyScore = st
       ? Math.log1p(st.posts + st.steps * 0.4 + st.exchanges * 1.5) * 3.5
       : 0;
-    const quietPenalty =
-      (tm.collapsed ? 5 : 0) +
-      (st && st.total > 0 && st.active === 0 ? 18 : 0);
+    const footprintR = teamFootprintRadius(renderedTotal, tm.collapsed, killedCount);
+    const activityWeight = killedOnly
+      ? -200 + historyScore * 0.25 - (tm.collapsed ? 5 : 0)
+      : 500 + liveActivity + historyScore - (tm.collapsed ? 5 : 0);
     return {
       id: tm.id,
-      footprintR: teamFootprintRadius(renderedTotal, tm.collapsed, killedCount),
-      activityWeight: liveActivity + historyScore - quietPenalty,
+      footprintR,
+      activityWeight,
+      killedOnly,
+      minOriginR: killedOnly && hasAnyLiveTeam ? CENTER_CLEARANCE + 76 + footprintR : CENTER_CLEARANCE + footprintR,
     };
   });
 
   if (unassignedCount > 0) {
+    teamCollapsedMap.set('', false);
     const st = teamNodeStats.get('');
     const historyScore = st ? Math.log1p(st.posts + st.steps * 0.4 + st.exchanges * 1.5) * 3.8 : 0;
+    const killedOnly = unassignedKilledCount >= unassignedCount;
+    const footprintR = teamFootprintRadius(unassignedCount, false, unassignedKilledCount);
     discSlots.push({
       id: '',
-      footprintR: teamFootprintRadius(unassignedCount, false, unassignedKilledCount),
-      activityWeight: historyScore,
+      footprintR,
+      activityWeight: killedOnly ? -200 + historyScore * 0.25 : 500 + historyScore,
+      killedOnly,
+      minOriginR: killedOnly && hasAnyLiveTeam ? CENTER_CLEARANCE + 76 + footprintR : CENTER_CLEARANCE + footprintR,
     });
   }
 
-  // Distinct inter-team channel gap (~48px) separates snug teams cleanly (~2.2-2.8x intra-team gap)
-  const { outerR: discOuterR, anchors: teamAnchors } = computeFilledDiscAnchors(
-    discSlots,
-    discEdges,
-    {
-      gap: 48,
-      centerClearance: 86,
-      relaxIterations: 76,
-      previousAnchors: previousTeamAnchors && previousTeamAnchors.size > 0 ? previousTeamAnchors : undefined,
-    },
-  );
+  const hasPrevLayout = Boolean(prevLayout && prevLayout.teamAnchors.size > 0);
+  const { outerR: discOuterR, anchors: teamAnchors } = hasPrevLayout
+    ? placeIncrementalDiscAnchors(
+        discSlots,
+        discEdges,
+        prevLayout!.teamAnchors,
+        prevLayout!.teamFootprints,
+        prevLayout!.teamCollapsed,
+        teamCollapsedMap,
+        DISC_GAP,
+        CENTER_CLEARANCE,
+      )
+    : computeFilledDiscAnchors(discSlots, discEdges, {
+        gap: DISC_GAP,
+        centerClearance: CENTER_CLEARANCE,
+        relaxIterations: 72,
+      });
+
   const slotFootprintMap = new Map(discSlots.map((s) => [s.id, s.footprintR]));
   const onlyUnassigned = discSlots.length === 1 && discSlots[0].id === '';
 
@@ -2156,7 +2595,7 @@ function reconcileNodeGraphState(
     ev.w += weight;
   }
 
-  // Group non-coordinator/non-overseer actor members by team and compute snug asymmetric offsets
+  // Group non-coordinator/non-overseer actor members by team and compute/preserve local offsets
   const membersByTeam = new Map<string, NeuralNodeSpec[]>();
   for (const spec of data.nodes) {
     if (spec.kind !== 'actor' || spec.tier === 'coordinator' || spec.tier === 'overseer') continue;
@@ -2174,12 +2613,72 @@ function reconcileNodeGraphState(
   for (const [tid, list] of membersByTeam.entries()) {
     teamMemberCountMap.set(tid, list.length);
     const ta = teamAnchors.get(tid) ?? { x: 0, y: 0 };
+    const wasCollapsed = prevLayout?.teamCollapsed.get(tid) === true;
+
+    // Incremental fast path: preserve local offsets of settled members so new messages NEVER reshuffle a team!
+    if (hasPrevLayout && !wasCollapsed && prevLayout!.memberLocalOffsets.size > 0) {
+      const existingOffsets: Array<{ id: string; x: number; y: number; r: number }> = [];
+      const newSpecs: NeuralNodeSpec[] = [];
+      for (const spec of list) {
+        const prevOff = prevLayout!.memberLocalOffsets.get(spec.id);
+        if (prevOff) {
+          memberLocalOffsets.set(spec.id, prevOff);
+          existingOffsets.push({ id: spec.id, x: prevOff.x, y: prevOff.y, r: nodeRadiusFor(spec) });
+        } else {
+          newSpecs.push(spec);
+        }
+      }
+
+      if (existingOffsets.length > 0) {
+        // Place ONLY newly spawned members into clean open spots inside this team
+        for (let ni = 0; ni < newSpecs.length; ni++) {
+          const spec = newSpecs[ni];
+          const r = nodeRadiusFor(spec);
+          const pad = isKilledSpec(spec) ? 18 : 28;
+          // Anchor near parent if inside the same team, else around centroid (0, 0)
+          const parentOff = spec.parent ? memberLocalOffsets.get(spec.parent) : null;
+          const ox = parentOff ? parentOff.x : 0;
+          const oy = parentOff ? parentOff.y : 0;
+          let placedPt: Point2D = { x: ox, y: oy };
+          let found = false;
+          const baseAng = stableHash01(spec.id) * Math.PI * 2;
+          for (let ring = 0; ring < 8 && !found; ring++) {
+            const rad = 36 + ring * 26;
+            for (let k = 0; k < 16; k++) {
+              const ang = baseAng + (k / 16) * Math.PI * 2;
+              const cx = ox + Math.cos(ang) * rad;
+              const cy = oy + Math.sin(ang) * rad;
+              let ok = true;
+              for (let eIdx = 0; eIdx < existingOffsets.length; eIdx++) {
+                const ex = existingOffsets[eIdx];
+                const req = r + ex.r + pad;
+                const ddx = cx - ex.x;
+                const ddy = cy - ex.y;
+                if (ddx * ddx + ddy * ddy < req * req) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) {
+                placedPt = { x: cx, y: cy };
+                found = true;
+                break;
+              }
+            }
+          }
+          memberLocalOffsets.set(spec.id, placedPt);
+          existingOffsets.push({ id: spec.id, x: placedPt.x, y: placedPt.y, r });
+        }
+        continue;
+      }
+    }
+
     const baseAngle = Math.hypot(ta.x, ta.y) > 1 ? Math.atan2(ta.y, ta.x) : -Math.PI / 2;
     const seedInputs: TeamMemberSeedInput[] = list.map((spec) => {
       const ext = nodeExternalAngles.get(spec.id);
       const preferredAngle =
         ext && Math.hypot(ext.sx, ext.sy) > 0.001 ? Math.atan2(ext.sy, ext.sx) : null;
-      const isKilled = spec.killed || spec.status === 'killed';
+      const isKilled = isKilledSpec(spec);
       const isActive =
         !isKilled &&
         (spec.status === 'working' ||
@@ -2241,16 +2740,21 @@ function reconcileNodeGraphState(
     const tid = spec.teamId || '';
     const teamAnchor = teamAnchors.get(tid) ?? { x: 0, y: 0 };
     const teamFp = slotFootprintMap.get(tid) ?? 64;
-    const sameTeamPad = spec.killed || spec.status === 'killed' ? 14 : 26;
+    const sameTeamPad = isKilledSpec(spec) ? 17 : 31;
 
     let anchor: Point2D;
     if (spec.tier === 'coordinator') {
       anchor = { x: 0, y: 0 };
     } else if (spec.tier === 'overseer') {
-      const oRadius = Math.max(168, discOuterR + 58);
-      const oAngle = -Math.PI * 0.24 + overseerIdx * 0.24;
+      const existingOverseer = bodiesMap.get(spec.id);
+      if (hasPrevLayout && existingOverseer) {
+        anchor = { x: existingOverseer.anchorX, y: existingOverseer.anchorY };
+      } else {
+        const oRadius = Math.max(196, discOuterR + 68);
+        const oAngle = -Math.PI * 0.24 + overseerIdx * 0.24;
+        anchor = { x: Math.cos(oAngle) * oRadius, y: Math.sin(oAngle) * oRadius };
+      }
       overseerIdx += 1;
-      anchor = { x: Math.cos(oAngle) * oRadius, y: Math.sin(oAngle) * oRadius };
     } else if (spec.kind === 'ghost' && spec.ghostMeta) {
       const proposerBody = bodiesMap.get(spec.ghostMeta.proposer);
       const base = proposerBody ? { x: proposerBody.x, y: proposerBody.y } : teamAnchor;
@@ -2320,33 +2824,42 @@ function reconcileNodeGraphState(
     nextById.set(spec.id, body);
   });
 
-  // Build structural hierarchy springs matched to each member's compact seeded offset
+  // Build soft Obsidian structural hierarchy springs — ZERO pulling tether from killed agents to @coordinator!
   const springs: NeuralSpring[] = [];
   for (const b of nextBodies) {
     if (b.spec.tier === 'coordinator') continue;
     const parentId = b.spec.parent ?? 'coordinator';
     const parentBody = nextById.get(parentId) ?? nextById.get('coordinator');
     if (!parentBody || parentBody === b) continue;
+
+    // Detach killed agents and killed-only team orbs from @coordinator so they never clutter the center
+    if (parentBody.spec.tier === 'coordinator' && isKilledSpec(b.spec)) {
+      continue;
+    }
+
     const rawAnchorDist = Math.hypot(b.anchorX - parentBody.anchorX, b.anchorY - parentBody.anchorY);
 
     if (b.spec.kind === 'ghost') {
-      springs.push({ a: parentBody, b, rest: 62, k: 0.036, kind: 'ghost' });
+      springs.push({ a: parentBody, b, rest: 62, k: 0.022, kind: 'ghost' });
+    } else if (b.spec.tier === 'deep_worker') {
+      const satRest = parentBody.r + b.r + (isKilledSpec(b.spec) ? 13 : 20);
+      springs.push({ a: parentBody, b, rest: satRest, k: 0.022, kind: 'hierarchy' });
     } else if (b.spec.tier === 'overseer') {
-      springs.push({ a: parentBody, b, rest: Math.max(144, rawAnchorDist * 0.96), k: 0.015, kind: 'overseer' });
+      springs.push({ a: parentBody, b, rest: Math.max(168, rawAnchorDist * 0.96), k: 0.0085, kind: 'overseer' });
     } else if (b.spec.kind === 'cluster' || b.spec.tier === 'sub_orchestrator') {
-      springs.push({ a: parentBody, b, rest: Math.max(92, rawAnchorDist), k: 0.0085, kind: 'hierarchy' });
+      springs.push({ a: parentBody, b, rest: Math.max(118, rawAnchorDist), k: 0.0038, kind: 'hierarchy' });
     } else if (parentBody.spec.tier === 'coordinator') {
       springs.push({
         a: parentBody,
         b,
-        rest: Math.max(96, rawAnchorDist),
-        k: 0.0045,
+        rest: Math.max(118, rawAnchorDist),
+        k: 0.0026,
         kind: 'hierarchy',
       });
     } else {
       const teamSize = teamMemberCountMap.get(b.spec.teamId || '') ?? 1;
-      const minLocalRest = parentBody.r + b.r + (b.spec.killed ? 14 : 24);
-      const adaptiveK = Math.max(0.0038, Math.min(0.01, 0.012 / Math.sqrt(Math.max(1, teamSize / 4))));
+      const minLocalRest = parentBody.r + b.r + (isKilledSpec(b.spec) ? 17 : 28);
+      const adaptiveK = Math.max(0.0022, Math.min(0.0062, 0.0076 / Math.sqrt(Math.max(1, teamSize / 4))));
       springs.push({
         a: parentBody,
         b,
@@ -2357,8 +2870,9 @@ function reconcileNodeGraphState(
     }
   }
 
-  // Build Tier 1 cooperation springs (tight intra-team talking clusters + readable cross-team bridges!)
+  // Build Obsidian-soft cooperation springs that ramp up nonlinearly to cluster hard on heavy connections!
   const messageSprings: NeuralSpring[] = [];
+  let activeSpringWeightTotal = 0;
   for (const { u, v, weight, direct } of pairWeights.values()) {
     const a = nextById.get(u);
     const b = nextById.get(v);
@@ -2367,29 +2881,38 @@ function reconcileNodeGraphState(
     if (baseK <= 0) continue;
     const sameTeam = a.spec.teamId !== '' && a.spec.teamId === b.spec.teamId;
     const involvesCoord = a.spec.tier === 'coordinator' || b.spec.tier === 'coordinator';
-    const bothKilled = a.spec.killed && b.spec.killed;
+    const aKilled = isKilledSpec(a.spec);
+    const bKilled = isKilledSpec(b.spec);
+    const bothKilled = aKilled && bKilled;
 
     if (sameTeam) {
       const talkW = talkingPairs.get(`${u}\0${v}`) ?? 0;
       const effW = talkW > 0 ? talkW : weight * 0.5;
+      const norm = Math.min(1, Math.log1p(effW) / Math.log1p(32));
       const tightGap = bothKilled
-        ? Math.max(10, 15 - Math.min(5, Math.log1p(effW) * 1.8))
-        : Math.max(14, 23 - Math.min(9, Math.log1p(effW) * 3.1));
+        ? Math.max(9.5, 16.5 - norm * 7)
+        : Math.max(13, 25 - norm * 12);
       const rest = a.r + b.r + tightGap;
       const k =
         direct > 0
-          ? Math.min(0.056, 0.02 + Math.log1p(effW) * 0.012)
-          : Math.min(0.026, baseK * 1.25);
-      messageSprings.push({ a, b, rest, k, kind: 'message' });
+          ? Math.min(0.048, 0.0035 + 0.0445 * Math.pow(norm, 1.55))
+          : Math.min(0.022, baseK * 1.15);
+      messageSprings.push({ a, b, rest, k, kind: 'message', weight: effW });
+      activeSpringWeightTotal += effW;
     } else if (involvesCoord) {
       const other = a.spec.tier === 'coordinator' ? b : a;
+      // Zero pulling connection from killed agents to @coordinator!
+      if (isKilledSpec(other.spec)) continue;
       const teamDist = Math.hypot(other.teamAnchorX, other.teamAnchorY);
-      const rest = Math.max(a.r + b.r + 92, teamDist > 20 ? teamDist * 0.88 : 138);
-      messageSprings.push({ a, b, rest, k: baseK * 0.22, kind: 'message' });
+      const rest = Math.max(a.r + b.r + 115, teamDist > 20 ? teamDist * 0.9 : 160);
+      messageSprings.push({ a, b, rest, k: baseK * 0.16, kind: 'message', weight });
+      activeSpringWeightTotal += weight;
     } else {
-      const rest = Math.max(a.r + b.r + 42, 92 - Math.min(26, Math.log1p(weight) * 8));
-      const k = Math.min(0.034, baseK * 1.38);
-      messageSprings.push({ a, b, rest, k, kind: 'message' });
+      const norm = Math.min(1, Math.log1p(weight) / Math.log1p(36));
+      const rest = Math.max(a.r + b.r + 44, 110 - norm * 44);
+      const k = Math.min(0.036, baseK * 1.65);
+      messageSprings.push({ a, b, rest, k, kind: 'message', weight });
+      activeSpringWeightTotal += weight;
     }
   }
 
@@ -2399,12 +2922,17 @@ function reconcileNodeGraphState(
     springs,
     messageSprings,
     talkingPairs,
+    talkAdj,
     teamCoopPairs,
     teamCoopKeys,
+    teamCoopAdj,
     teamAnchors,
     slotFootprintMap,
+    teamCollapsedMap,
+    memberLocalOffsets,
     discOuterR,
     exchangeTotal,
+    activeSpringWeightTotal,
     newBodiesCount,
     maxAnchorShift,
   };
@@ -2418,42 +2946,61 @@ function stepNodePhysicsBodies(
   teamCoopPairs: TeamCoopPair[],
   teamCoopKeys: Set<string>,
   draggedBody: NeuralBody | null = null,
+  precomputed?: {
+    talkAdj?: Map<string, Map<string, number>>;
+    teamCoopAdj?: Map<string, Set<string>>;
+    spatial?: SpatialHashWorkspace;
+  },
 ): { hulls: TeamHullInfo[]; liveOuterR: number; maxV: number } {
-  if (bodies.length === 0) return { hulls: [], liveOuterR: 0, maxV: 0 };
+  const count = bodies.length;
+  if (count === 0) return { hulls: [], liveOuterR: 0, maxV: 0 };
 
-  // 1. Soft per-node anchor gravity + gentle Obsidian radial center gravity
-  for (let i = 0; i < bodies.length; i++) {
+  // 1. Gentle Obsidian anchor gravity + live-only subtle center gravity (killed agents never pulled to center!)
+  let hasLiveNonCoord = false;
+  let maxNodeR = 16;
+  for (let i = 0; i < count; i++) {
     const b = bodies[i];
+    if (b.r > maxNodeR) maxNodeR = b.r;
+    const isKilled = isKilledSpec(b.spec);
+    if (!isKilled && b.spec.tier !== 'coordinator' && b.spec.tier !== 'overseer') {
+      hasLiveNonCoord = true;
+    }
     if (draggedBody === b) continue;
     const pull =
       b.spec.tier === 'coordinator'
         ? 0.1
         : b.spec.tier === 'overseer'
-          ? 0.014
+          ? isKilled
+            ? 0.0028
+            : 0.0075
           : b.spec.kind === 'cluster' || b.spec.tier === 'sub_orchestrator'
-            ? 0.0115
+            ? isKilled
+              ? 0.002
+              : 0.0048
             : b.spec.kind === 'ghost'
-              ? 0.0085
-              : 0.0052;
+              ? 0.0065
+              : isKilled
+                ? 0.0014
+                : 0.0024;
     b.vx += (b.anchorX - b.x) * pull;
     b.vy += (b.anchorY - b.y) * pull;
 
-    if (b.spec.tier !== 'coordinator' && b.spec.tier !== 'overseer') {
+    if (!isKilled && b.spec.tier !== 'coordinator' && b.spec.tier !== 'overseer') {
       const originDistSq = b.x * b.x + b.y * b.y;
-      if (originDistSq > 14400) {
-        b.vx -= b.x * 0.00042;
-        b.vy -= b.y * 0.00042;
+      if (originDistSq > 25600) {
+        b.vx -= b.x * 0.00018;
+        b.vy -= b.y * 0.00018;
       }
     }
   }
 
-  // 2. Softened hierarchy spring stretch
+  // 2. Softened Obsidian hierarchy spring stretch
   for (let i = 0; i < springs.length; i++) {
     const sp = springs[i];
     const dx = sp.b.x - sp.a.x;
     const dy = sp.b.y - sp.a.y;
     const d = Math.max(1, Math.hypot(dx, dy));
-    const f = Math.max(-2.1, Math.min(2.1, (d - sp.rest) * sp.k));
+    const f = Math.max(-0.95, Math.min(0.95, (d - sp.rest) * sp.k));
     const invD = 1 / d;
     const fx = dx * invD * f;
     const fy = dy * invD * f;
@@ -2467,7 +3014,8 @@ function stepNodePhysicsBodies(
     }
   }
 
-  // 2b. Tier 1 cooperation springs (pulls talking teammates tightly together & cross-team peers to facing rims)
+  // 2b. Cooperation springs (weight-scaled force cap: light 1-2 msg pings stay whisper-soft even across long distances,
+  // while heavy 15-40+ msg collaborations still cluster tightly!)
   for (let i = 0; i < messageSprings.length; i++) {
     const sp = messageSprings[i];
     const dx = sp.b.x - sp.a.x;
@@ -2475,7 +3023,10 @@ function stepNodePhysicsBodies(
     const distSq = dx * dx + dy * dy;
     if (distSq <= sp.rest * sp.rest) continue;
     const d = Math.sqrt(distSq);
-    const f = Math.min(3.5, (d - sp.rest) * sp.k);
+    const w = sp.weight ?? 1;
+    const wNorm = Math.min(1, Math.log1p(Math.max(0, w)) / Math.log1p(36));
+    const maxF = 0.1 + 2.35 * Math.pow(wNorm, 1.85);
+    const f = Math.min(maxF, (d - sp.rest) * sp.k);
     const invD = 1 / d;
     const fx = dx * invD * f;
     const fy = dy * invD * f;
@@ -2489,123 +3040,181 @@ function stepNodePhysicsBodies(
     }
   }
 
-  // Pre-build allocation-free adjacency lookups for the inner O(N^2) repulsion loop
-  const talkAdj = new Map<string, Set<string>>();
-  for (const key of talkingPairs.keys()) {
-    const sep = key.indexOf('\0');
-    if (sep <= 0) continue;
-    const u = key.slice(0, sep);
-    const v = key.slice(sep + 1);
-    let su = talkAdj.get(u);
-    if (!su) {
-      su = new Set();
-      talkAdj.set(u, su);
+  // Reuse precomputed adjacency lookups (or build on demand for direct callers)
+  let talkAdj = precomputed?.talkAdj;
+  if (!talkAdj) {
+    talkAdj = new Map<string, Map<string, number>>();
+    for (const [key, tw] of talkingPairs.entries()) {
+      const sep = key.indexOf('\0');
+      if (sep <= 0) continue;
+      const u = key.slice(0, sep);
+      const v = key.slice(sep + 1);
+      let mu = talkAdj.get(u);
+      if (!mu) {
+        mu = new Map();
+        talkAdj.set(u, mu);
+      }
+      mu.set(v, tw);
+      let mv = talkAdj.get(v);
+      if (!mv) {
+        mv = new Map();
+        talkAdj.set(v, mv);
+      }
+      mv.set(u, tw);
     }
-    su.add(v);
-    let sv = talkAdj.get(v);
-    if (!sv) {
-      sv = new Set();
-      talkAdj.set(v, sv);
-    }
-    sv.add(u);
-  }
-  const teamCoopAdj = new Map<string, Set<string>>();
-  for (const key of teamCoopKeys) {
-    const sep = key.indexOf('\0');
-    if (sep <= 0) continue;
-    const t1 = key.slice(0, sep);
-    const t2 = key.slice(sep + 1);
-    let s1 = teamCoopAdj.get(t1);
-    if (!s1) {
-      s1 = new Set();
-      teamCoopAdj.set(t1, s1);
-    }
-    s1.add(t2);
-    let s2 = teamCoopAdj.get(t2);
-    if (!s2) {
-      s2 = new Set();
-      teamCoopAdj.set(t2, s2);
-    }
-    s2.add(t1);
   }
 
-  // 3. 3-Tier pairwise node repulsion (Tier 1 talking < Tier 2 same-team < Tier 3 cross-team)
-  const count = bodies.length;
+  let teamCoopAdj = precomputed?.teamCoopAdj;
+  if (!teamCoopAdj) {
+    teamCoopAdj = new Map<string, Set<string>>();
+    for (const key of teamCoopKeys) {
+      const sep = key.indexOf('\0');
+      if (sep <= 0) continue;
+      const t1 = key.slice(0, sep);
+      const t2 = key.slice(sep + 1);
+      let s1 = teamCoopAdj.get(t1);
+      if (!s1) {
+        s1 = new Set();
+        teamCoopAdj.set(t1, s1);
+      }
+      s1.add(t2);
+      let s2 = teamCoopAdj.get(t2);
+      if (!s2) {
+        s2 = new Set();
+        teamCoopAdj.set(t2, s2);
+      }
+      s2.add(t1);
+    }
+  }
+
+  // 3. O(N) Spatial-Hash 3-Tier pairwise node repulsion (Tier 1 talking < Tier 2 same-team < Tier 3 cross-team)
+  const MAX_CROSS_PAD = 76;
+  const cellSize = Math.max(96, maxNodeR * 2 + MAX_CROSS_PAD + 4);
+  const invCell = 1 / cellSize;
+
+  const spatial = precomputed?.spatial ?? createSpatialHashWorkspace();
+  if (spatial.next.length < count) {
+    spatial.next = new Int32Array(count);
+    spatial.cellX = new Int32Array(count);
+    spatial.cellY = new Int32Array(count);
+  }
+  const cellHead = spatial.head;
+  const cellNext = spatial.next;
+  const bodyCX = spatial.cellX;
+  const bodyCY = spatial.cellY;
+  cellHead.clear();
+
+  for (let i = 0; i < count; i++) {
+    const b = bodies[i];
+    const cx = Math.max(-32760, Math.min(32760, Math.floor(b.x * invCell)));
+    const cy = Math.max(-32760, Math.min(32760, Math.floor(b.y * invCell)));
+    bodyCX[i] = cx;
+    bodyCY[i] = cy;
+    const key = (cx + 32768) * 65536 + (cy + 32768);
+    cellNext[i] = cellHead.get(key) ?? -1;
+    cellHead.set(key, i);
+  }
+
   for (let i = 0; i < count; i++) {
     const a = bodies[i];
     const aTid = a.spec.teamId;
-    const aKilled = a.spec.killed || a.spec.status === 'killed';
+    const aKilled = isKilledSpec(a.spec);
     const aCanMove = draggedBody !== a && a.spec.tier !== 'coordinator';
     const aTalks = talkAdj.get(a.id);
     const aCoopTeams = aTid ? teamCoopAdj.get(aTid) : undefined;
     const aIsCoord = a.spec.tier === 'coordinator';
-    for (let j = i + 1; j < count; j++) {
-      const b = bodies[j];
-      let dx = b.x - a.x;
-      let dy = b.y - a.y;
-      const distSq = dx * dx + dy * dy;
+    const baseCX = bodyCX[i];
+    const baseCY = bodyCY[i];
 
-      // Fast outer bounding reject eliminates >95% of pairs with zero lookups
-      const maxMinD = a.r + b.r + 62;
-      if (distSq >= maxMinD * maxMinD) continue;
+    for (let oy = -1; oy <= 1; oy++) {
+      const ny = baseCY + oy;
+      for (let ox = -1; ox <= 1; ox++) {
+        const nKey = (baseCX + ox + 32768) * 65536 + (ny + 32768);
+        let j = cellHead.get(nKey);
+        if (j === undefined) continue;
+        while (j !== -1) {
+          if (j > i) {
+            const b = bodies[j];
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            const distSq = dx * dx + dy * dy;
 
-      const bTid = b.spec.teamId;
-      const sameTeam = aTid !== '' && aTid === bTid;
-      const bKilled = b.spec.killed || b.spec.status === 'killed';
-      const talks = aTalks !== undefined && aTalks.has(b.id);
+            const maxMinD = a.r + b.r + MAX_CROSS_PAD;
+            if (distSq < maxMinD * maxMinD) {
+              const bTid = b.spec.teamId;
+              const sameTeam = aTid !== '' && aTid === bTid;
+              const bKilled = isKilledSpec(b.spec);
+              const talkW = aTalks !== undefined ? aTalks.get(b.id) ?? 0 : 0;
+              const talks = talkW > 0;
 
-      let pad: number;
-      let innerPad: number;
-      if (sameTeam) {
-        if (talks) {
-          // Tier 1: directly talking teammates snuggle into readable conversation clusters
-          pad = aKilled && bKilled ? 10 : aKilled || bKilled ? 13 : 16;
-          innerPad = aKilled && bKilled ? 7.5 : aKilled || bKilled ? 10 : 12;
-        } else {
-          // Tier 2: same-team non-talking teammates stay snug & cohesive
-          pad = aKilled && bKilled ? 14 : aKilled || bKilled ? 20 : 27;
-          innerPad = aKilled && bKilled ? 11 : aKilled || bKilled ? 16 : 22;
+              let pad: number;
+              let innerPad: number;
+              const isDeepPair =
+                (a.spec.tier === 'deep_worker' && a.spec.parent === b.id) ||
+                (b.spec.tier === 'deep_worker' && b.spec.parent === a.id) ||
+                (a.spec.tier === 'deep_worker' &&
+                  b.spec.tier === 'deep_worker' &&
+                  a.spec.parent &&
+                  a.spec.parent === b.spec.parent);
+              if (isDeepPair) {
+                pad = aKilled && bKilled ? 8 : 11;
+                innerPad = aKilled && bKilled ? 5.5 : 8;
+              } else if (sameTeam) {
+                if (talks) {
+                  // Tier 1: directly talking teammates snuggle closer with stronger conversation volume
+                  const tightBonus = talkW >= 8 ? 2 : 0;
+                  pad = aKilled && bKilled ? 10.5 - tightBonus * 0.5 : aKilled || bKilled ? 14 - tightBonus * 0.5 : 16.5 - tightBonus;
+                  innerPad = Math.max(7.5, pad - 4);
+                } else {
+                  // Tier 2: same-team non-talking teammates get clean breathing room
+                  pad = aKilled && bKilled ? 17 : aKilled || bKilled ? 24 : 31;
+                  innerPad = aKilled && bKilled ? 13 : aKilled || bKilled ? 19 : 25;
+                }
+              } else if (talks && !aIsCoord && b.spec.tier !== 'coordinator') {
+                // Cross-team directly cooperating peers pull close across the inter-team bridge channel
+                pad = 40;
+                innerPad = 29;
+              } else {
+                // Tier 3: airy separation between different teams (~2.2-2.6x intra-team gap)
+                const coopTeams = aCoopTeams !== undefined && bTid !== '' && aCoopTeams.has(bTid);
+                pad = coopTeams ? 64 : MAX_CROSS_PAD;
+                innerPad = coopTeams ? 50 : 60;
+              }
+
+              const minD = a.r + b.r + pad;
+              if (distSq < minD * minD) {
+                let d: number;
+                if (distSq < 0.25) {
+                  const a0 = ((i * 31 + j * 17) % 360) * 0.0174533;
+                  dx = Math.cos(a0) * 0.5;
+                  dy = Math.sin(a0) * 0.5;
+                  d = 0.5;
+                } else {
+                  d = Math.sqrt(distSq);
+                }
+
+                const overlap = (minD - d) / minD;
+                let push = overlap * (sameTeam ? 1.85 : 2.15);
+                const innerD = a.r + b.r + innerPad;
+                if (d < innerD) {
+                  push += ((innerD - d) / innerD) * 3.4;
+                }
+                const invD = 1 / d;
+                const px = dx * invD * push;
+                const py = dy * invD * push;
+                if (aCanMove) {
+                  a.vx -= px;
+                  a.vy -= py;
+                }
+                if (draggedBody !== b && b.spec.tier !== 'coordinator') {
+                  b.vx += px;
+                  b.vy += py;
+                }
+              }
+            }
+          }
+          j = cellNext[j];
         }
-      } else if (talks && !aIsCoord && b.spec.tier !== 'coordinator') {
-        // Cross-team directly cooperating peers pull close across the inter-team bridge channel
-        pad = 36;
-        innerPad = 26;
-      } else {
-        // Tier 3: distinct separation between different teams (~2.2-2.8x intra-team gap)
-        const coopTeams = aCoopTeams !== undefined && bTid !== '' && aCoopTeams.has(bTid);
-        pad = coopTeams ? 56 : 62;
-        innerPad = coopTeams ? 44 : 50;
-      }
-
-      const minD = a.r + b.r + pad;
-      if (distSq >= minD * minD) continue;
-
-      let d: number;
-      if (distSq < 0.25) {
-        const a0 = ((i * 31 + j * 17) % 360) * 0.0174533;
-        dx = Math.cos(a0) * 0.5;
-        dy = Math.sin(a0) * 0.5;
-        d = 0.5;
-      } else {
-        d = Math.sqrt(distSq);
-      }
-
-      const overlap = (minD - d) / minD;
-      let push = overlap * (sameTeam ? 3.1 : 3.55);
-      const innerD = a.r + b.r + innerPad;
-      if (d < innerD) {
-        push += ((innerD - d) / innerD) * 5.6;
-      }
-      const invD = 1 / d;
-      const px = dx * invD * push;
-      const py = dy * invD * push;
-      if (aCanMove) {
-        a.vx -= px;
-        a.vy -= py;
-      }
-      if (draggedBody !== b && b.spec.tier !== 'coordinator') {
-        b.vx += px;
-        b.vy += py;
       }
     }
   }
@@ -2623,29 +3232,54 @@ function stepNodePhysicsBodies(
         teamGroups.set(b.spec.teamId, list);
       }
       list.push(b);
+    } else if (
+      b.spec.kind === 'actor' &&
+      !b.spec.teamId &&
+      b.spec.tier !== 'coordinator' &&
+      b.spec.tier !== 'overseer' &&
+      isKilledSpec(b.spec) &&
+      draggedBody !== b
+    ) {
+      // Keep unassigned killed agents outside @coordinator's central clearing
+      const minDist = hasLiveNonCoord ? 180 : 124;
+      const dSq = b.x * b.x + b.y * b.y;
+      if (dSq < minDist * minDist) {
+        const d = Math.sqrt(dSq);
+        const nx = d > 0.5 ? b.x / d : Math.cos(i * GOLDEN_ANGLE);
+        const ny = d > 0.5 ? b.y / d : Math.sin(i * GOLDEN_ANGLE);
+        const push = ((minDist - d) / minDist) * 0.85;
+        b.vx += nx * push;
+        b.vy += ny * push;
+      }
     }
   }
 
   const hulls: TeamHullInfo[] = [];
   const hullByTeamId = new Map<string, TeamHullInfo>();
+  const hullAllKilled = new Map<string, boolean>();
   let liveOuterR = 0;
+  let hasLiveHull = false;
 
   for (const [teamId, members] of teamGroups.entries()) {
     let cx = 0;
     let cy = 0;
+    let allKilled = true;
     for (let i = 0; i < members.length; i++) {
       cx += members[i].x;
       cy += members[i].y;
+      if (!isKilledSpec(members[i].spec)) allKilled = false;
     }
     cx /= members.length;
     cy /= members.length;
+    if (!allKilled) hasLiveHull = true;
+    hullAllKilled.set(teamId, allKilled);
 
     const isCluster = members[0].spec.kind === 'cluster';
-    let visualR = isCluster ? members[0].r + 24 : 42;
+    let visualR = isCluster ? members[0].r + 24 : 44;
     let sumDistSq = 0;
 
     if (!isCluster) {
-      const leashR = Math.max(members[0].teamFootprintR * 1.12, 76);
+      const leashR = Math.max(members[0].teamFootprintR * 1.15, 84);
       for (let i = 0; i < members.length; i++) {
         const m = members[i];
         const dx = m.x - cx;
@@ -2657,7 +3291,7 @@ function stepNodePhysicsBodies(
 
         // Soft boundary leash keeps each team cohesive while letting cross-team peers lean to the rim
         if (members.length > 1 && dm > leashR && draggedBody !== m) {
-          const pull = Math.min(1.5, (dm - leashR) * 0.011);
+          const pull = Math.min(0.95, (dm - leashR) * 0.0075);
           const invDm = 1 / dm;
           m.vx -= dx * invDm * pull;
           m.vy -= dy * invDm * pull;
@@ -2667,8 +3301,8 @@ function stepNodePhysicsBodies(
 
     const rmsR = Math.sqrt(sumDistSq / Math.max(1, members.length));
     const coreR = isCluster
-      ? members[0].r + 22
-      : Math.min(visualR, Math.max(members[0].teamFootprintR * 0.88, rmsR * 1.36 + 22));
+      ? members[0].r + 24
+      : Math.min(visualR, Math.max(members[0].teamFootprintR * 0.88, rmsR * 1.36 + 24));
 
     const info: TeamHullInfo = { teamId, members, cx, cy, r: coreR, visualR };
     hulls.push(info);
@@ -2677,7 +3311,7 @@ function stepNodePhysicsBodies(
     if (outerExt > liveOuterR) liveOuterR = outerExt;
   }
 
-  // 4b. Inter-team cooperation attraction: cooperating teams drift into neighboring positions across a clean bridge channel
+  // 4b. Inter-team cooperation attraction: soft for casual mentions, pulls heavily collaborating teams adjacent!
   for (let i = 0; i < teamCoopPairs.length; i++) {
     const coop = teamCoopPairs[i];
     const ha = hullByTeamId.get(coop.teamA);
@@ -2685,12 +3319,14 @@ function stepNodePhysicsBodies(
     if (!ha || !hb) continue;
     const dx = hb.cx - ha.cx;
     const dy = hb.cy - ha.cy;
-    const idealDist = ha.r + hb.r + 42;
+    const idealDist = ha.r + hb.r + 52;
     const distSq = dx * dx + dy * dy;
     if (distSq <= idealDist * idealDist) continue;
     const d = Math.sqrt(distSq);
-    const kTeam = Math.min(0.0052, 0.0014 + Math.log1p(coop.weight) * 0.0012);
-    const pull = Math.min(0.8, (d - idealDist) * kTeam);
+    const norm = Math.min(1, Math.log1p(coop.weight) / Math.log1p(38));
+    const kTeam = 0.00045 + 0.0052 * Math.pow(norm, 1.5);
+    const maxTeamPull = 0.06 + 0.62 * Math.pow(norm, 1.8);
+    const pull = Math.min(maxTeamPull, (d - idealDist) * kTeam);
     const invD = 1 / d;
     const px = dx * invD * pull;
     const py = dy * invD * pull;
@@ -2708,16 +3344,17 @@ function stepNodePhysicsBodies(
     }
   }
 
-  // 4c. Coordinator clearance & soft inter-team channel separation (~44-54px)
+  // 4c. Coordinator clearance (extra wide for killed-only teams!) & airy inter-team channel separation
   for (let i = 0; i < hulls.length; i++) {
     const ha = hulls[i];
+    const aAllKilled = hullAllKilled.get(ha.teamId) === true;
     const distCoordSq = ha.cx * ha.cx + ha.cy * ha.cy;
-    const minCoordDist = ha.r + 52;
+    const minCoordDist = ha.r + (aAllKilled && hasLiveHull ? 164 : 96);
     if (distCoordSq < minCoordDist * minCoordDist) {
       const distCoord = Math.sqrt(distCoordSq);
       const nx = distCoord > 0.5 ? ha.cx / distCoord : 1;
       const ny = distCoord > 0.5 ? ha.cy / distCoord : 0;
-      const push = ((minCoordDist - distCoord) / minCoordDist) * 1.45;
+      const push = ((minCoordDist - distCoord) / minCoordDist) * 0.88;
       for (let m = 0; m < ha.members.length; m++) {
         if (draggedBody === ha.members[m]) continue;
         ha.members[m].vx += nx * push;
@@ -2727,11 +3364,13 @@ function stepNodePhysicsBodies(
 
     for (let j = i + 1; j < hulls.length; j++) {
       const hb = hulls[j];
-      let dx = hb.cx - ha.cx;
-      let dy = hb.cy - ha.cy;
       const pairKey = ha.teamId < hb.teamId ? `${ha.teamId}\0${hb.teamId}` : `${hb.teamId}\0${ha.teamId}`;
       const cooperating = teamCoopKeys.has(pairKey);
-      const minD = ha.r + hb.r + (cooperating ? 38 : 50);
+      const minD = ha.r + hb.r + (cooperating ? 48 : 66);
+      let dx = hb.cx - ha.cx;
+      if (dx >= minD || dx <= -minD) continue;
+      let dy = hb.cy - ha.cy;
+      if (dy >= minD || dy <= -minD) continue;
       const distSq = dx * dx + dy * dy;
       if (distSq >= minD * minD) continue;
 
@@ -2743,7 +3382,7 @@ function stepNodePhysicsBodies(
       } else {
         d = Math.sqrt(distSq);
       }
-      const push = Math.min(1.45, ((minD - d) / minD) * (cooperating ? 0.9 : 1.3));
+      const push = Math.min(0.95, ((minD - d) / minD) * (cooperating ? 0.62 : 0.88));
       const invD = 1 / d;
       const px = dx * invD * push;
       const py = dy * invD * push;
@@ -2760,13 +3399,13 @@ function stepNodePhysicsBodies(
     }
   }
 
-  // 5. Integrate node bodies with damping and speed cap
+  // 5. Integrate node bodies with viscous Obsidian damping and smooth speed cap
   let maxV = 0;
   for (let i = 0; i < count; i++) {
     const b = bodies[i];
     if (draggedBody === b) continue;
-    b.vx *= 0.8;
-    b.vy *= 0.8;
+    b.vx *= 0.74;
+    b.vy *= 0.74;
     const speedSq = b.vx * b.vx + b.vy * b.vy;
     let speed = 0;
     if (speedSq > 0) {
@@ -2790,6 +3429,24 @@ function stepNodePhysicsBodies(
   return { hulls, liveOuterR, maxV };
 }
 
+export interface SimulatedSpringSummary {
+  from: string;
+  to: string;
+  kind: NeuralSpring['kind'];
+  k: number;
+  rest: number;
+}
+
+export interface SimulatedGraphResult {
+  bodies: Map<string, SimulatedBodyState>;
+  teamAnchors: Map<string, Point2D>;
+  discOuterR: number;
+  liveOuterR: number;
+  springs: SimulatedSpringSummary[];
+  messageSprings: SimulatedSpringSummary[];
+  maxAnchorShift: number;
+}
+
 /**
  * Headless deterministic layout + physics runner using the exact same reconciliation and physics
  * engine as NeuralForceGraph (used for unit tests & layout verification).
@@ -2797,13 +3454,9 @@ function stepNodePhysicsBodies(
 export function simulateNeuralGraph(
   data: NeuralGraphInput,
   steps = 72,
-): {
-  bodies: Map<string, SimulatedBodyState>;
-  teamAnchors: Map<string, Point2D>;
-  discOuterR: number;
-  liveOuterR: number;
-} {
+): SimulatedGraphResult {
   const bodiesMap = new Map<string, NeuralBody>();
+  const spatial = createSpatialHashWorkspace();
   const state = reconcileNodeGraphState(data, bodiesMap);
   let liveOuterR = state.discOuterR;
   for (let i = 0; i < steps; i++) {
@@ -2815,6 +3468,7 @@ export function simulateNeuralGraph(
       state.teamCoopPairs,
       state.teamCoopKeys,
       null,
+      { talkAdj: state.talkAdj, teamCoopAdj: state.teamCoopAdj, spatial },
     );
     liveOuterR = res.liveOuterR;
   }
@@ -2828,7 +3482,7 @@ export function simulateNeuralGraph(
       anchorX: b.anchorX,
       anchorY: b.anchorY,
       teamId: b.spec.teamId,
-      killed: b.spec.killed || b.spec.status === 'killed',
+      killed: isKilledSpec(b.spec),
     });
   }
   return {
@@ -2836,7 +3490,127 @@ export function simulateNeuralGraph(
     teamAnchors: state.teamAnchors,
     discOuterR: state.discOuterR,
     liveOuterR,
+    springs: state.springs.map((s) => ({ from: s.a.id, to: s.b.id, kind: s.kind, k: s.k, rest: s.rest })),
+    messageSprings: state.messageSprings.map((s) => ({ from: s.a.id, to: s.b.id, kind: s.kind, k: s.k, rest: s.rest })),
+    maxAnchorShift: state.maxAnchorShift,
   };
+}
+
+/**
+ * Simulates an initial swarm settling followed by one or more incremental live updates
+ * (e.g. new board messages arriving), returning per-step displacement diagnostics.
+ */
+export function simulateNeuralGraphIncremental(
+  initialData: NeuralGraphInput,
+  updatedData: NeuralGraphInput,
+  initialSteps = 72,
+  updateSteps = 30,
+): {
+  before: SimulatedGraphResult;
+  after: SimulatedGraphResult;
+  maxBodyDisplacement: number;
+  medianBodyDisplacement: number;
+  maxTeamAnchorShift: number;
+} {
+  const bodiesMap = new Map<string, NeuralBody>();
+  const spatial = createSpatialHashWorkspace();
+  const s1 = reconcileNodeGraphState(initialData, bodiesMap);
+  let liveOuterR1 = s1.discOuterR;
+  for (let i = 0; i < initialSteps; i++) {
+    const res = stepNodePhysicsBodies(
+      s1.activeBodies,
+      s1.springs,
+      s1.messageSprings,
+      s1.talkingPairs,
+      s1.teamCoopPairs,
+      s1.teamCoopKeys,
+      null,
+      { talkAdj: s1.talkAdj, teamCoopAdj: s1.teamCoopAdj, spatial },
+    );
+    liveOuterR1 = res.liveOuterR;
+  }
+
+  const snapshotBodies = (list: NeuralBody[]): Map<string, SimulatedBodyState> => {
+    const out = new Map<string, SimulatedBodyState>();
+    for (const b of list) {
+      out.set(b.id, {
+        id: b.id,
+        x: b.x,
+        y: b.y,
+        r: b.r,
+        anchorX: b.anchorX,
+        anchorY: b.anchorY,
+        teamId: b.spec.teamId,
+        killed: isKilledSpec(b.spec),
+      });
+    }
+    return out;
+  };
+
+  const beforeBodies = snapshotBodies(s1.activeBodies);
+  const before: SimulatedGraphResult = {
+    bodies: beforeBodies,
+    teamAnchors: new Map(s1.teamAnchors),
+    discOuterR: s1.discOuterR,
+    liveOuterR: liveOuterR1,
+    springs: s1.springs.map((s) => ({ from: s.a.id, to: s.b.id, kind: s.kind, k: s.k, rest: s.rest })),
+    messageSprings: s1.messageSprings.map((s) => ({ from: s.a.id, to: s.b.id, kind: s.kind, k: s.k, rest: s.rest })),
+    maxAnchorShift: s1.maxAnchorShift,
+  };
+
+  const prevLayout: PreviousGraphLayout = {
+    teamAnchors: s1.teamAnchors,
+    teamFootprints: s1.slotFootprintMap,
+    teamCollapsed: s1.teamCollapsedMap,
+    memberLocalOffsets: s1.memberLocalOffsets,
+  };
+  const s2 = reconcileNodeGraphState(updatedData, bodiesMap, prevLayout);
+  let liveOuterR2 = s2.discOuterR;
+  for (let i = 0; i < updateSteps; i++) {
+    const res = stepNodePhysicsBodies(
+      s2.activeBodies,
+      s2.springs,
+      s2.messageSprings,
+      s2.talkingPairs,
+      s2.teamCoopPairs,
+      s2.teamCoopKeys,
+      null,
+      { talkAdj: s2.talkAdj, teamCoopAdj: s2.teamCoopAdj, spatial },
+    );
+    liveOuterR2 = res.liveOuterR;
+  }
+
+  const afterBodies = snapshotBodies(s2.activeBodies);
+  const displacements: number[] = [];
+  let maxBodyDisplacement = 0;
+  for (const [id, bBefore] of beforeBodies.entries()) {
+    const bAfter = afterBodies.get(id);
+    if (!bAfter) continue;
+    const d = Math.hypot(bAfter.x - bBefore.x, bAfter.y - bBefore.y);
+    displacements.push(d);
+    if (d > maxBodyDisplacement) maxBodyDisplacement = d;
+  }
+  const medianBodyDisplacement = medianOf(displacements) ?? 0;
+
+  let maxTeamAnchorShift = 0;
+  for (const [tid, aBefore] of before.teamAnchors.entries()) {
+    const aAfter = s2.teamAnchors.get(tid);
+    if (!aAfter) continue;
+    const d = Math.hypot(aAfter.x - aBefore.x, aAfter.y - aBefore.y);
+    if (d > maxTeamAnchorShift) maxTeamAnchorShift = d;
+  }
+
+  const after: SimulatedGraphResult = {
+    bodies: afterBodies,
+    teamAnchors: s2.teamAnchors,
+    discOuterR: s2.discOuterR,
+    liveOuterR: liveOuterR2,
+    springs: s2.springs.map((s) => ({ from: s.a.id, to: s.b.id, kind: s.kind, k: s.k, rest: s.rest })),
+    messageSprings: s2.messageSprings.map((s) => ({ from: s.a.id, to: s.b.id, kind: s.kind, k: s.k, rest: s.rest })),
+    maxAnchorShift: s2.maxAnchorShift,
+  };
+
+  return { before, after, maxBodyDisplacement, medianBodyDisplacement, maxTeamAnchorShift };
 }
 
 // ============================================================================
@@ -2860,14 +3634,32 @@ export class NeuralForceGraph {
   private springs: NeuralSpring[] = [];
   private messageSprings: NeuralSpring[] = [];
   private talkingPairs = new Map<string, number>();
+  private talkAdj = new Map<string, Map<string, number>>();
   private teamCoopPairs: TeamCoopPair[] = [];
   private teamCoopKeys = new Set<string>();
+  private teamCoopAdj = new Map<string, Set<string>>();
+  private spatial = createSpatialHashWorkspace();
+  private prevLayout: PreviousGraphLayout | null = null;
   private lastTeamAnchors = new Map<string, Point2D>();
   private discOuterR = 0;
   private lastExchangeTotal = 0;
+  private lastActiveSpringWeightTotal = 0;
   private teamHeaderHits: TeamHeaderHit[] = [];
   private taskToggleHits: TaskToggleHit[] = [];
   private taskHitRects: Array<{ task: TaskBody; x: number; y: number; w: number; h: number }> = [];
+
+  private physicsVersion = 0;
+  private dataVersion = 0;
+  private lastPaintTs = 0;
+  private dirtyPaint = true;
+  private cachedHullsPhysicsVersion = -1;
+  private cachedHullsDataVersion = -1;
+  private cachedTeamHulls: CachedTeamHull[] = [];
+  private cachedTeamHubById = new Map<string, NeuralBody>();
+  private cachedTeamMembersMap = new Map<string, NeuralBody[]>();
+  private cachedHeaderKey = '';
+  private cachedHeaderPlacements: TeamHeaderPlacementResult[] = [];
+  private textWidthCache = new Map<string, number>();
 
   private width = 420;
   private height = 360;
@@ -2970,7 +3762,10 @@ export class NeuralForceGraph {
 
   public refreshTheme(): void {
     this.colorCache.clear();
+    this.textWidthCache.clear();
+    this.cachedHeaderKey = '';
     this.theme = this.readTheme();
+    this.dirtyPaint = true;
     this.wake();
   }
 
@@ -2981,6 +3776,7 @@ export class NeuralForceGraph {
       return;
     }
     this.theme = this.readTheme();
+    this.dirtyPaint = true;
     this.resize();
     if (!this.hasAutoFitted && this.activeBodies.length > 0) {
       this.fitToView(false);
@@ -3014,7 +3810,10 @@ export class NeuralForceGraph {
       this.camY = nextH / 2;
     }
     // Paint synchronously right after canvas buffer resize to eliminate 1-frame flash/flicker
+    this.dirtyPaint = true;
     if (this.visible) {
+      this.dirtyPaint = false;
+      this.lastPaintTs = performance.now();
       this.paint();
     }
     this.wake();
@@ -3022,11 +3821,11 @@ export class NeuralForceGraph {
 
   public settleAndFit(): void {
     if (!this.frozen && this.activeBodies.length > 0) {
-      this.energy = Math.max(this.energy, 0.9);
+      this.energy = Math.max(this.energy, 0.72);
       for (let i = 0; i < 24; i++) {
         this.stepPhysics();
       }
-      this.energy = 0.55;
+      this.energy = 0.35;
     }
     this.fitToView(true);
     this.wake();
@@ -3036,7 +3835,10 @@ export class NeuralForceGraph {
     this.bodiesMap.clear();
     this.tasksMap.clear();
     this.lastTeamAnchors.clear();
+    this.prevLayout = null;
     this.discOuterR = 0;
+    this.lastActiveSpringWeightTotal = 0;
+    this.cachedHeaderKey = '';
     this.hasAutoFitted = false;
     if (this.frozen) {
       this.frozen = false;
@@ -3046,6 +3848,7 @@ export class NeuralForceGraph {
       this.reconcileBodies(this.data, true);
       this.fitToView(true);
     }
+    this.dirtyPaint = true;
     this.wake();
   }
 
@@ -3118,8 +3921,12 @@ export class NeuralForceGraph {
       this.bodiesMap.clear();
       this.tasksMap.clear();
       this.lastTeamAnchors.clear();
+      this.prevLayout = null;
       this.discOuterR = 0;
       this.lastExchangeTotal = 0;
+      this.lastActiveSpringWeightTotal = 0;
+      this.cachedHeaderKey = '';
+      this.cachedHullsPhysicsVersion = -1;
       this.hasAutoFitted = false;
       this.hoverNodeId = null;
       this.hoverEdgeKey = null;
@@ -3137,26 +3944,38 @@ export class NeuralForceGraph {
     if (!this.hasAutoFitted && this.activeBodies.length > 0 && this.visible) {
       this.fitToView(false);
     }
+    this.dirtyPaint = true;
     this.wake();
   }
 
   private reconcileBodies(data: NeuralGraphInput, isFreshSwarm: boolean): void {
-    const prevAnchors = isFreshSwarm ? undefined : this.lastTeamAnchors;
-    const state = reconcileNodeGraphState(data, this.bodiesMap, prevAnchors);
+    const prevCount = this.activeBodies.length;
+    const state = reconcileNodeGraphState(data, this.bodiesMap, isFreshSwarm ? null : this.prevLayout);
 
     this.activeBodies = state.activeBodies;
     this.activeBodyById = state.activeBodyById;
     this.springs = state.springs;
     this.messageSprings = state.messageSprings;
     this.talkingPairs = state.talkingPairs;
+    this.talkAdj = state.talkAdj;
     this.teamCoopPairs = state.teamCoopPairs;
     this.teamCoopKeys = state.teamCoopKeys;
+    this.teamCoopAdj = state.teamCoopAdj;
     this.lastTeamAnchors = state.teamAnchors;
+    this.prevLayout = {
+      teamAnchors: state.teamAnchors,
+      teamFootprints: state.slotFootprintMap,
+      teamCollapsed: state.teamCollapsedMap,
+      memberLocalOffsets: state.memberLocalOffsets,
+    };
     this.discOuterR = state.discOuterR;
 
-    const exchangesChanged = Math.abs(state.exchangeTotal - this.lastExchangeTotal) > 0.01;
+    const springWeightDelta = Math.abs(state.activeSpringWeightTotal - this.lastActiveSpringWeightTotal);
+    const activeSpringsChanged = springWeightDelta > 0.01;
     this.lastExchangeTotal = state.exchangeTotal;
+    this.lastActiveSpringWeightTotal = state.activeSpringWeightTotal;
     let maxAnchorShift = state.maxAnchorShift;
+    const bodyCountChanged = state.activeBodies.length !== prevCount;
 
     // Reconcile outer-edge Task Tabulas (orbiting cleanly outside the filled-disc perimeter!)
     const nextTasks: TaskBody[] = [];
@@ -3245,14 +4064,25 @@ export class NeuralForceGraph {
     this.activeTasks = nextTasks;
     this.activeTaskById = nextTaskById;
 
+    this.dataVersion += 1;
+    if (isFreshSwarm || state.newBodiesCount > 0 || bodyCountChanged || maxAnchorShift > 0.5) {
+      this.physicsVersion += 1;
+    }
+
     if (isFreshSwarm && state.activeBodies.length > 0) {
       this.energy = 1;
-      for (let step = 0; step < 64; step++) {
+      for (let step = 0; step < 56; step++) {
         this.stepPhysics();
       }
-      this.energy = 0.42;
-    } else if ((state.newBodiesCount > 0 || newTasksCount > 0 || maxAnchorShift > 20 || exchangesChanged) && !this.frozen) {
-      this.energy = Math.max(this.energy, maxAnchorShift > 60 ? 0.78 : exchangesChanged ? 0.45 : 0.58);
+      this.energy = 0.28;
+    } else if (!this.frozen) {
+      if (state.newBodiesCount > 0 || newTasksCount > 0 || maxAnchorShift > 18) {
+        // Gentle Obsidian wake when nodes/teams appear or expand — never catapults the whole field
+        this.energy = Math.max(this.energy, maxAnchorShift > 80 ? 0.42 : 0.3);
+      } else if (activeSpringsChanged) {
+        // Subtle localized nudge on new messages (only affected pair glides smoothly)
+        this.energy = Math.max(this.energy, 0.16);
+      }
     }
   }
 
@@ -3269,7 +4099,10 @@ export class NeuralForceGraph {
       this.teamCoopPairs,
       this.teamCoopKeys,
       draggedBody,
+      { talkAdj: this.talkAdj, teamCoopAdj: this.teamCoopAdj, spatial: this.spatial },
     );
+    this.physicsVersion += 1;
+    this.dirtyPaint = true;
     let maxV = bodyMaxV;
 
     // 6. Outer-edge Task Tabula physics (always orbit cleanly outside the live filled-disc perimeter!)
@@ -3379,7 +4212,7 @@ export class NeuralForceGraph {
       }
     }
 
-    this.energy = this.dragBody || this.dragTask ? 1 : Math.min(1, maxV * 0.52 + this.energy * 0.955);
+    this.energy = this.dragBody || this.dragTask ? 1 : Math.min(1, maxV * 0.45 + this.energy * 0.935);
   }
 
   private needsContinuousFrames(): boolean {
@@ -3443,18 +4276,157 @@ export class NeuralForceGraph {
         this.camZ = this.targetCam.z;
         this.targetCam = null;
       }
+      this.dirtyPaint = true;
       this.cb.onZoomChange(Math.round(this.camZ * 100));
     }
 
-    if (!this.frozen && this.energy > 0.015) {
+    const physicsActive = !this.frozen && this.energy > 0.015;
+    if (physicsActive) {
       this.stepPhysics();
     }
 
-    this.paint();
+    const needsHighFps = Boolean(this.dragBody || this.dragTask || this.dragPan || this.targetCam || physicsActive);
+    const minPaintInterval =
+      !needsHighFps && this.activeBodies.length >= 300
+        ? 66
+        : !needsHighFps && this.activeBodies.length >= 120
+          ? 45
+          : 0;
+
+    if (this.dirtyPaint || needsHighFps || minPaintInterval === 0 || ts - this.lastPaintTs >= minPaintInterval) {
+      this.dirtyPaint = false;
+      this.lastPaintTs = ts;
+      this.paint();
+    }
 
     if (this.needsContinuousFrames()) {
       this.rafId = requestAnimationFrame((nextTs) => this.tick(nextTs));
     }
+  }
+
+  private measureTextCached(ctx: CanvasRenderingContext2D, font: string, text: string): number {
+    const key = `${font}\0${text}`;
+    const cached = this.textWidthCache.get(key);
+    if (cached !== undefined) return cached;
+    ctx.font = font;
+    const w = ctx.measureText(text).width;
+    if (this.textWidthCache.size >= 4000) this.textWidthCache.clear();
+    this.textWidthCache.set(key, w);
+    return w;
+  }
+
+  private ensureTeamHullCache(data: NeuralGraphInput): void {
+    if (
+      this.cachedHullsPhysicsVersion === this.physicsVersion &&
+      this.cachedHullsDataVersion === this.dataVersion
+    ) {
+      return;
+    }
+    this.cachedHullsPhysicsVersion = this.physicsVersion;
+    this.cachedHullsDataVersion = this.dataVersion;
+
+    const teamMembersMap = new Map<string, NeuralBody[]>();
+    for (let i = 0; i < this.activeBodies.length; i++) {
+      const b = this.activeBodies[i];
+      if (b.spec.kind !== 'actor' || !b.spec.teamId) continue;
+      let list = teamMembersMap.get(b.spec.teamId);
+      if (!list) {
+        list = [];
+        teamMembersMap.set(b.spec.teamId, list);
+      }
+      list.push(b);
+    }
+
+    const hulls: CachedTeamHull[] = [];
+    const teamHubById = new Map<string, NeuralBody>();
+
+    for (let tIdx = 0; tIdx < data.teams.length; tIdx++) {
+      const tm = data.teams[tIdx];
+      if (!tm.id || tm.collapsed) continue;
+      const members = teamMembersMap.get(tm.id);
+      if (!members || members.length === 0) continue;
+
+      let cx = 0;
+      let cy = 0;
+      let allKilled = true;
+      for (let i = 0; i < members.length; i++) {
+        const b = members[i];
+        cx += b.x;
+        cy += b.y;
+        if (!isKilledSpec(b.spec)) allKilled = false;
+      }
+      cx /= members.length;
+      cy /= members.length;
+
+      let maxR = 46;
+      for (let i = 0; i < members.length; i++) {
+        const b = members[i];
+        const d = Math.hypot(b.x - cx, b.y - cy) + b.r + 24;
+        if (d > maxR) maxR = d;
+      }
+
+      let hub: NeuralBody | null = null;
+      if (tm.leadName) {
+        hub = members.find((m) => m.id === tm.leadName || m.spec.name === tm.leadName) ?? null;
+      }
+      if (!hub) {
+        const subOrchs = members
+          .filter((m) => m.spec.tier === 'sub_orchestrator')
+          .sort((a, b) => Number(isKilledSpec(a.spec)) - Number(isKilledSpec(b.spec)) || b.r - a.r);
+        hub = subOrchs[0] ?? null;
+      }
+      if (!hub) {
+        const ranked = [...members].sort((a, b) => {
+          const liveDiff = Number(isKilledSpec(a.spec)) - Number(isKilledSpec(b.spec));
+          if (liveDiff !== 0) return liveDiff;
+          const actDiff = b.spec.posts + (b.spec.exchanges ?? 0) - (a.spec.posts + (a.spec.exchanges ?? 0));
+          if (Math.abs(actDiff) > 2) return actDiff;
+          return Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y);
+        });
+        hub = ranked[0] ?? null;
+      }
+      if (hub) teamHubById.set(tm.id, hub);
+
+      const hullPad = allKilled ? 17 : 19;
+      const hullPolygon = computeOrganicTeamHull(members, hullPad, 1);
+
+      let minX = cx - maxR;
+      let maxX = cx + maxR;
+      let minY = cy - maxR;
+      let maxY = cy + maxR;
+      if (hullPolygon.length >= 3) {
+        minX = Infinity;
+        maxX = -Infinity;
+        minY = Infinity;
+        maxY = -Infinity;
+        for (let i = 0; i < hullPolygon.length; i++) {
+          const pt = hullPolygon[i];
+          if (pt.x < minX) minX = pt.x;
+          if (pt.x > maxX) maxX = pt.x;
+          if (pt.y < minY) minY = pt.y;
+          if (pt.y > maxY) maxY = pt.y;
+        }
+      }
+
+      hulls.push({
+        teamId: tm.id,
+        cx,
+        cy,
+        maxR,
+        minX,
+        minY,
+        maxX,
+        maxY,
+        hullPolygon,
+        hub,
+        allKilled,
+        memberCount: members.length,
+      });
+    }
+
+    this.cachedTeamMembersMap = teamMembersMap;
+    this.cachedTeamHubById = teamHubById;
+    this.cachedTeamHulls = hulls;
   }
 
   private paint(): void {
@@ -3475,6 +4447,15 @@ export class NeuralForceGraph {
 
     ctx.translate(this.camX, this.camY);
     ctx.scale(this.camZ, this.camZ);
+
+    // Compute visible world viewport once for fast frustum culling across all layers
+    const invZ = 1 / Math.max(0.05, this.camZ);
+    const cullPad = 96 * invZ;
+    const viewMinX = -this.camX * invZ - cullPad;
+    const viewMaxX = (W - this.camX) * invZ + cullPad;
+    const viewMinY = -this.camY * invZ - cullPad;
+    const viewMaxY = (H - this.camY) * invZ + cullPad;
+    const massiveGraph = this.activeBodies.length >= 150 || data.teams.length >= 22;
 
     const searchQ = data.searchQuery.trim().toLowerCase();
     const matchesSearch = (spec: NeuralNodeSpec): boolean => {
@@ -3536,20 +4517,18 @@ export class NeuralForceGraph {
     }
 
     // ------------------------------------------------------------------------
-    // Layer 1: Soft Organic Area-Highlight Team Regions (pills deferred to foreground Layer 6!)
+    // Layer 1: Soft Organic Area-Highlight Team Regions (cached hulls + viewport frustum culling!)
     // ------------------------------------------------------------------------
+    this.ensureTeamHullCache(data);
     const teamColorMap = new Map<string, string>();
-    for (const tm of data.teams) teamColorMap.set(tm.id, this.resolveColor(tm.color));
-    const teamMembersMap = new Map<string, NeuralBody[]>();
-    for (const b of this.activeBodies) {
-      if (b.spec.kind !== 'actor' || !b.spec.teamId) continue;
-      let list = teamMembersMap.get(b.spec.teamId);
-      if (!list) {
-        list = [];
-        teamMembersMap.set(b.spec.teamId, list);
-      }
-      list.push(b);
+    const teamById = new Map<string, NeuralTeamSpec>();
+    for (const tm of data.teams) {
+      teamById.set(tm.id, tm);
+      teamColorMap.set(tm.id, this.resolveColor(tm.color));
     }
+    const teamMembersMap = this.cachedTeamMembersMap;
+    const teamHubById = this.cachedTeamHubById;
+    const teamAllKilledById = new Map<string, boolean>();
     this.teamHeaderHits = [];
 
     interface PendingTeamHeader {
@@ -3565,73 +4544,44 @@ export class NeuralForceGraph {
       memberCount: number;
     }
     const pendingTeamHeaders: PendingTeamHeader[] = [];
-    const teamHubById = new Map<string, NeuralBody>();
-    const teamById = new Map<string, NeuralTeamSpec>();
-    for (const tm of data.teams) teamById.set(tm.id, tm);
 
     const largeSwarm = data.teams.length >= 10;
-    for (const tm of data.teams) {
-      if (!tm.id || tm.collapsed) continue;
-      const members = teamMembersMap.get(tm.id);
+    for (let hIdx = 0; hIdx < this.cachedTeamHulls.length; hIdx++) {
+      const ch = this.cachedTeamHulls[hIdx];
+      const tm = teamById.get(ch.teamId);
+      if (!tm || tm.collapsed) continue;
+      teamAllKilledById.set(ch.teamId, ch.allKilled);
+
+      const members = teamMembersMap.get(ch.teamId);
       if (!members || members.length === 0) continue;
 
-      let cx = 0;
-      let cy = 0;
-      for (const b of members) {
-        cx += b.x;
-        cy += b.y;
-      }
-      cx /= members.length;
-      cy /= members.length;
-
-      let maxR = 46;
-      for (const b of members) {
-        const d = Math.hypot(b.x - cx, b.y - cy) + b.r + 24;
-        if (d > maxR) maxR = d;
-      }
-
-      // Select canonical team hub (lead > sub_orchestrator > highest-activity inward live member) for clean hierarchy spokes
-      let hub: NeuralBody | null = null;
-      if (tm.leadName) {
-        hub = members.find((m) => m.id === tm.leadName || m.spec.name === tm.leadName) ?? null;
-      }
-      if (!hub) {
-        const subOrchs = members
-          .filter((m) => m.spec.tier === 'sub_orchestrator')
-          .sort((a, b) => Number(a.spec.killed) - Number(b.spec.killed) || b.r - a.r);
-        hub = subOrchs[0] ?? null;
-      }
-      if (!hub) {
-        const ranked = [...members].sort((a, b) => {
-          const liveDiff = Number(a.spec.killed) - Number(b.spec.killed);
-          if (liveDiff !== 0) return liveDiff;
-          const actDiff = b.spec.posts + (b.spec.exchanges ?? 0) - (a.spec.posts + (a.spec.exchanges ?? 0));
-          if (Math.abs(actDiff) > 2) return actDiff;
-          return Math.hypot(a.x, a.y) - Math.hypot(b.x, b.y);
-        });
-        hub = ranked[0] ?? null;
-      }
-      if (hub) teamHubById.set(tm.id, hub);
-
-      const hullPad = members.every((m) => m.spec.killed) ? 17 : 19;
-      const hullPolygon = computeOrganicTeamHull(members, hullPad, 1);
       const tCol = teamColorMap.get(tm.id) ?? C.groupPurple;
       const teamHovered = this.hoverTeamId === tm.id;
-      const hasSpotlight = members.some((m) => spotlight.has(m.id));
+      const hasSpotlight = spotlight.size > 0 && members.some((m) => spotlight.has(m.id));
       const teamDim = spotlight.size > 0 && !hasSpotlight;
       const isHot = tm.targetedNow || teamHovered;
 
-      if (hullPolygon.length >= 3) {
+      const hullVisible =
+        ch.maxX >= viewMinX &&
+        ch.minX <= viewMaxX &&
+        ch.maxY >= viewMinY &&
+        ch.minY <= viewMaxY;
+
+      if (hullVisible && ch.hullPolygon.length >= 3) {
         ctx.save();
         ctx.globalAlpha = teamDim ? 0.2 : 1;
 
-        // Soft tinted area highlight (clean territory cue without stark separation)
-        const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, Math.max(36, maxR));
-        grad.addColorStop(0, this.rgba(tCol, isHot ? 0.165 : hasSpotlight ? 0.14 : 0.125));
-        grad.addColorStop(0.72, this.rgba(tCol, isHot ? 0.135 : hasSpotlight ? 0.115 : 0.105));
-        grad.addColorStop(1, this.rgba(tCol, isHot ? 0.11 : hasSpotlight ? 0.095 : 0.088));
-        ctx.fillStyle = grad;
-        this.traceOrganicHullPath(ctx, hullPolygon);
+        if (massiveGraph && !isHot && !hasSpotlight && this.camZ < 0.65) {
+          // Flat translucent fill at low zoom avoids creating 80+ radial gradients per frame
+          ctx.fillStyle = this.rgba(tCol, 0.11);
+        } else {
+          const grad = ctx.createRadialGradient(ch.cx, ch.cy, 4, ch.cx, ch.cy, Math.max(36, ch.maxR));
+          grad.addColorStop(0, this.rgba(tCol, isHot ? 0.165 : hasSpotlight ? 0.14 : 0.125));
+          grad.addColorStop(0.72, this.rgba(tCol, isHot ? 0.135 : hasSpotlight ? 0.115 : 0.105));
+          grad.addColorStop(1, this.rgba(tCol, isHot ? 0.11 : hasSpotlight ? 0.095 : 0.088));
+          ctx.fillStyle = grad;
+        }
+        this.traceOrganicHullPath(ctx, ch.hullPolygon);
         ctx.fill();
 
         // Crisp calm hairline perimeter (solid, brightening smoothly on hover/targeted)
@@ -3642,27 +4592,28 @@ export class NeuralForceGraph {
         ctx.lineWidth = isHot ? 1.55 : 1.15;
         ctx.lineJoin = 'round';
         ctx.setLineDash([]);
-        this.traceOrganicHullPath(ctx, hullPolygon);
+        this.traceOrganicHullPath(ctx, ch.hullPolygon);
         ctx.stroke();
         ctx.restore();
       }
 
       pendingTeamHeaders.push({
         team: tm,
-        cx,
-        cy,
-        maxR,
-        hullPolygon,
+        cx: ch.cx,
+        cy: ch.cy,
+        maxR: ch.maxR,
+        hullPolygon: ch.hullPolygon,
         tCol,
         teamHovered,
         teamDim,
         hasSpotlight,
-        memberCount: members.length,
+        memberCount: ch.memberCount,
       });
     }
 
     // ------------------------------------------------------------------------
-    // Layer 2: Clean Hierarchical Spokes (@coordinator -> team leads/hubs/orbs + subtle intra-team tree)
+    // Layer 2: Clean Hierarchical Spokes (@coordinator -> LIVE team leads/hubs/orbs + subtle intra-team tree)
+    // Killed-only teams and killed agents stay detached from @coordinator unless hovered/selected!
     // ------------------------------------------------------------------------
     const coordBody = this.activeBodyById.get('coordinator') ?? null;
 
@@ -3673,6 +4624,12 @@ export class NeuralForceGraph {
         isActiveTeam: boolean,
         dashed = false,
       ): void => {
+        const minX = Math.min(coordBody.x, target.x) - 24;
+        const maxX = Math.max(coordBody.x, target.x) + 24;
+        const minY = Math.min(coordBody.y, target.y) - 24;
+        const maxY = Math.max(coordBody.y, target.y) + 24;
+        if (maxX < viewMinX || minX > viewMaxX || maxY < viewMinY || minY > viewMaxY) return;
+
         const touchesFocus = Boolean(focusNodeId && (focusNodeId === coordBody.id || focusNodeId === target.id));
         const inSpot = spotlight.size > 0 && spotlight.has(coordBody.id) && spotlight.has(target.id);
         const dim = spotlight.size > 0 && !inSpot;
@@ -3708,26 +4665,39 @@ export class NeuralForceGraph {
         ctx.restore();
       };
 
-      // 2a. One graceful spoke from @coordinator to each expanded team's lead/hub
+      // 2a. One graceful spoke from @coordinator to each live expanded team's lead/hub (dead teams shown only on focus)
       for (const [tid, hub] of teamHubById.entries()) {
         const tm = teamById.get(tid);
+        const allKilled = teamAllKilledById.get(tid) === true;
+        const focusedHere =
+          focusNodeId === hub.id ||
+          this.hoverTeamId === tid ||
+          (spotlight.size > 0 && spotlight.has(hub.id) && focusNodeId !== coordBody.id);
+        if (allKilled && !focusedHere) continue;
         const tCol = teamColorMap.get(tid) ?? C.fg3;
         const isActiveTeam = Boolean(
-          tm && (tm.workingCount > 0 || tm.approvalCount > 0 || tm.targetedNow || !hub.spec.killed),
+          tm && (tm.workingCount > 0 || tm.approvalCount > 0 || tm.targetedNow || !isKilledSpec(hub.spec)),
         );
         drawCoordSpoke(hub, tCol, isActiveTeam, false);
       }
 
-      // 2b. Clean spokes to collapsed team orbs, solo unassigned workers, and overseers
+      // 2b. Clean spokes to live collapsed team orbs, solo unassigned workers, and overseers
       for (const b of this.activeBodies) {
         if (b === coordBody) continue;
+        const bKilled = isKilledSpec(b.spec);
+        const focusedHere =
+          focusNodeId === b.id ||
+          (b.spec.kind === 'cluster' && this.hoverTeamId === b.spec.teamId) ||
+          (spotlight.size > 0 && spotlight.has(b.id) && focusNodeId !== coordBody.id);
+        if (bKilled && !focusedHere) continue;
+
         if (b.spec.kind === 'cluster') {
           const tCol = teamColorMap.get(b.spec.teamId) ?? this.resolveColor(b.spec.teamColor || C.groupPurple);
           drawCoordSpoke(b, tCol, Boolean(b.spec.clusterMeta?.workingCount), false);
         } else if (b.spec.tier === 'overseer') {
-          drawCoordSpoke(b, C.violet, !b.spec.killed, true);
+          drawCoordSpoke(b, C.violet, !bKilled, true);
         } else if (b.spec.kind === 'actor' && !b.spec.teamId) {
-          drawCoordSpoke(b, C.accent, !b.spec.killed, false);
+          drawCoordSpoke(b, C.accent, !bKilled, false);
         }
       }
 
@@ -3747,7 +4717,8 @@ export class NeuralForceGraph {
       }
     }
 
-    // 2d. Subtle intra-team lead/hub -> member structure
+    // 2d. Subtle intra-team lead/hub -> member structure (culls off-screen & low-zoom dead hairlines on massive graphs)
+    const skipLowZoomDeadTree = massiveGraph && this.camZ < 0.42 && spotlight.size === 0;
     for (const [tid, members] of teamMembersMap.entries()) {
       if (members.length <= 1) continue;
       const hub = teamHubById.get(tid);
@@ -3758,11 +4729,18 @@ export class NeuralForceGraph {
 
       for (const m of members) {
         if (m === hub) continue;
+        if (skipLowZoomDeadTree && isKilledSpec(m.spec)) continue;
         const parentBody =
           m.spec.parent && m.spec.parent !== 'coordinator' && memberSet.has(m.spec.parent)
             ? this.activeBodyById.get(m.spec.parent) ?? hub
             : hub;
         if (parentBody === m) continue;
+        const minX = Math.min(parentBody.x, m.x);
+        const maxX = Math.max(parentBody.x, m.x);
+        const minY = Math.min(parentBody.y, m.y);
+        const maxY = Math.max(parentBody.y, m.y);
+        if (maxX < viewMinX || minX > viewMaxX || maxY < viewMinY || minY > viewMaxY) continue;
+
         const touchesFocus = Boolean(focusNodeId && (focusNodeId === parentBody.id || focusNodeId === m.id));
         const inSpot = spotlight.size > 0 && spotlight.has(parentBody.id) && spotlight.has(m.id);
         const dim = spotlight.size > 0 && !inSpot;
@@ -3917,12 +4895,24 @@ export class NeuralForceGraph {
       const b = this.activeBodyById.get(e.to);
       if (!a || !b) continue;
 
+      // Frustum cull off-screen edges cheaply before curve math or gradient creation
+      const eMinX = Math.min(a.x, b.x) - 52;
+      const eMaxX = Math.max(a.x, b.x) + 52;
+      const eMinY = Math.min(a.y, b.y) - 52;
+      const eMaxY = Math.max(a.y, b.y) + 52;
+      if (eMaxX < viewMinX || eMinX > viewMaxX || eMaxY < viewMinY || eMinY > viewMaxY) continue;
+
       const isSelectedEdge = focusEdgeKey === e.key;
       const touchesFocus = Boolean(focusNodeId && (e.from === focusNodeId || e.to === focusNodeId));
       const isHot = e.activeNow || isSelectedEdge || touchesFocus;
       const dim = spotlight.size > 0 && !isHot;
 
       const isCoordEdge = a.spec.tier === 'coordinator' || b.spec.tier === 'coordinator';
+      // Hide stale historical coordinator<->killed arcs by default (reveal smoothly on hover/selection/activeNow)
+      if (isCoordEdge && !isHot) {
+        const otherNode = a.spec.tier === 'coordinator' ? b : a;
+        if (isKilledSpec(otherNode.spec)) continue;
+      }
       const isCrossTeam = !isCoordEdge && a.spec.teamId !== b.spec.teamId && (a.spec.teamId !== '' || b.spec.teamId !== '');
       const isPeerIntraTeam = !isCoordEdge && !isCrossTeam;
       const isOnlyAll = e.direct === 0 && e.viaGroup === 0;
@@ -3952,7 +4942,14 @@ export class NeuralForceGraph {
                     : C.fg2;
 
       let strokeStyle: string | CanvasGradient = solidStroke;
-      if (isCrossTeam && !isOnlyAll && !e.activeNow && !isGroupEdge && !(e.hasArtifactAttachment && isHot)) {
+      if (
+        isCrossTeam &&
+        !isOnlyAll &&
+        !e.activeNow &&
+        !isGroupEdge &&
+        !(e.hasArtifactAttachment && isHot) &&
+        !(massiveGraph && !isHot && this.camZ < 0.55)
+      ) {
         const edgeLen = Math.hypot(b.x - a.x, b.y - a.y);
         if (edgeLen > 4) {
           const grad = ctx.createLinearGradient(a.x, a.y, b.x, b.y);
@@ -4024,7 +5021,7 @@ export class NeuralForceGraph {
       ctx.setLineDash([]);
 
       // Crisp directional arrowhead cleanly placed right outside destination node boundary
-      if (!dim && (isHot || e.count >= 1)) {
+      if (!dim && (isHot || (e.count >= 1 && (this.camZ >= 0.36 || isCrossTeam)))) {
         const dist = Math.max(1, Math.hypot(b.x - a.x, b.y - a.y));
         const clearSpan = Math.max(4, dist - a.r - b.r);
         const tArrow = Math.max(0.54, Math.min(0.95, 1 - (b.r + 3.5) / dist));
@@ -4180,11 +5177,22 @@ export class NeuralForceGraph {
     }
 
     // ------------------------------------------------------------------------
-    // Layer 5: Glowing Activity-Scaled Nodes + Context Rings
+    // Layer 5: Glowing Activity-Scaled Nodes + Context Rings (frustum culled + zoom-adaptive LOD!)
     // ------------------------------------------------------------------------
     const pulseWave = this.reducedMotion ? 0.5 : 0.5 + 0.5 * Math.sin(this.tAnim * 3.1);
 
-    for (const b of this.activeBodies) {
+    for (let bIdx = 0; bIdx < this.activeBodies.length; bIdx++) {
+      const b = this.activeBodies[bIdx];
+      const padBound = b.r + 22;
+      if (
+        b.x + padBound < viewMinX ||
+        b.x - padBound > viewMaxX ||
+        b.y + padBound < viewMinY ||
+        b.y - padBound > viewMaxY
+      ) {
+        continue;
+      }
+
       const s = b.spec;
       const sc = this.statusColor(s.status);
       const isMatch = matchesSearch(s);
@@ -4193,6 +5201,16 @@ export class NeuralForceGraph {
       const isFocusedOrSpot = isSel || (spotlight.size > 0 && spotlight.has(b.id));
       const isWorking = s.presentAtStep && !s.killed && (s.status === 'working' || s.status === 'starting');
       const isApproval = s.presentAtStep && !s.killed && s.status === 'needs_approval';
+      const screenR = b.r * this.camZ;
+      const microDetail = screenR < 4.2 && !isSel && !isFocusedOrSpot && s.kind === 'actor' && s.tier !== 'coordinator';
+      const lowDetail =
+        !microDetail &&
+        massiveGraph &&
+        screenR < 6.8 &&
+        !isSel &&
+        !isFocusedOrSpot &&
+        s.kind === 'actor' &&
+        s.tier !== 'coordinator';
       const baseAlpha = !s.presentAtStep
         ? 0.22
         : s.killed
@@ -4251,7 +5269,7 @@ export class NeuralForceGraph {
       const isCoordNode = s.kind === 'actor' && s.tier === 'coordinator';
       const isSubOrchNode = s.kind === 'actor' && s.tier === 'sub_orchestrator';
       const isGoldenNode = isCoordNode || isSubOrchNode;
-      if (isGoldenNode && !s.killed && !dim) {
+      if (isGoldenNode && !s.killed && !dim && !microDetail) {
         const glowR = b.r + (isCoordNode ? 14 : 9);
         const glow = ctx.createRadialGradient(b.x, b.y, b.r * 0.45, b.x, b.y, glowR);
         glow.addColorStop(0, isCoordNode ? 'rgba(245, 158, 11, 0.36)' : 'rgba(234, 138, 21, 0.26)');
@@ -4266,27 +5284,31 @@ export class NeuralForceGraph {
       ctx.beginPath();
       ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
       if (isGoldenNode) {
-        const grad = ctx.createRadialGradient(
-          b.x - b.r * 0.3,
-          b.y - b.r * 0.32,
-          b.r * 0.12,
-          b.x,
-          b.y,
-          b.r * 1.05,
-        );
-        if (s.killed) {
-          grad.addColorStop(0, '#7c5120');
-          grad.addColorStop(1, '#4a2e10');
-        } else if (isCoordNode) {
-          grad.addColorStop(0, '#ffb938');
-          grad.addColorStop(0.55, '#e8820c');
-          grad.addColorStop(1, '#b54d06');
+        if (microDetail || lowDetail) {
+          ctx.fillStyle = s.killed ? '#664219' : isCoordNode ? '#e8820c' : '#d9720a';
         } else {
-          grad.addColorStop(0, '#f7a528');
-          grad.addColorStop(0.58, '#d9720a');
-          grad.addColorStop(1, '#9e4306');
+          const grad = ctx.createRadialGradient(
+            b.x - b.r * 0.3,
+            b.y - b.r * 0.32,
+            b.r * 0.12,
+            b.x,
+            b.y,
+            b.r * 1.05,
+          );
+          if (s.killed) {
+            grad.addColorStop(0, '#7c5120');
+            grad.addColorStop(1, '#4a2e10');
+          } else if (isCoordNode) {
+            grad.addColorStop(0, '#ffb938');
+            grad.addColorStop(0.55, '#e8820c');
+            grad.addColorStop(1, '#b54d06');
+          } else {
+            grad.addColorStop(0, '#f7a528');
+            grad.addColorStop(0.58, '#d9720a');
+            grad.addColorStop(1, '#9e4306');
+          }
+          ctx.fillStyle = grad;
         }
-        ctx.fillStyle = grad;
       } else {
         ctx.fillStyle = s.kind === 'ghost' ? this.rgba(C.card, 0.72) : C.card;
       }
@@ -4302,15 +5324,17 @@ export class NeuralForceGraph {
               : C.accent
             : s.tier === 'overseer'
               ? C.violet
-              : s.tier === 'sub_orchestrator'
-                ? '#fcd34d'
-                : s.tier === 'coordinator'
-                  ? s.isActiveSender
-                    ? C.ok
-                    : '#fde68a'
-                  : s.teamId
-                    ? teamColorMap.get(s.teamId) ?? sc
-                    : sc;
+              : s.tier === 'deep_worker'
+                ? '#22d3ee'
+                : s.tier === 'sub_orchestrator'
+                  ? '#fcd34d'
+                  : s.tier === 'coordinator'
+                    ? s.isActiveSender
+                      ? C.ok
+                      : '#fde68a'
+                    : s.teamId
+                      ? teamColorMap.get(s.teamId) ?? sc
+                      : sc;
 
       ctx.lineWidth = isSel
         ? 2.8
@@ -4324,14 +5348,18 @@ export class NeuralForceGraph {
                 : 1.7
               : 1.85;
       ctx.strokeStyle = borderCol;
-      if (s.tier === 'overseer' || s.killed || !s.presentAtStep || s.kind === 'ghost') {
-        ctx.setLineDash(s.killed && b.r < 13 ? [2.6, 2.0] : [3.5, 2.5]);
+      const useDash =
+        !microDetail &&
+        !(lowDetail && s.killed) &&
+        (s.tier === 'overseer' || s.tier === 'deep_worker' || s.killed || !s.presentAtStep || s.kind === 'ghost');
+      if (useDash) {
+        ctx.setLineDash(s.tier === 'deep_worker' ? [2.2, 2.0] : s.killed && b.r < 13 ? [2.6, 2.0] : [3.5, 2.5]);
       }
       ctx.stroke();
-      ctx.setLineDash([]);
+      if (useDash) ctx.setLineDash([]);
 
-      // Context occupancy outer progress arc (only when contextMax is known!)
-      if (s.kind === 'actor' && s.contextMax && s.contextMax > 0 && s.contextUsed > 0) {
+      // Context occupancy outer progress arc (only when contextMax is known and visible at zoom!)
+      if (!microDetail && s.kind === 'actor' && s.contextMax && s.contextMax > 0 && s.contextUsed > 0) {
         const pct = Math.max(0.03, Math.min(1, s.contextUsed / s.contextMax));
         const arcColor = pct >= 0.85 ? C.err : pct >= 0.7 ? C.warn : C.accent;
         // Subtle background track
@@ -4349,14 +5377,15 @@ export class NeuralForceGraph {
         ctx.stroke();
       }
 
-      // Inner brand logo (Gemini 4-point sparkle / Codex 6-petal blossom / mixed diagonal split)
+      // Inner brand logo (Gemini 4-point sparkle / Codex 6-petal blossom / lightweight LOD mark at low zoom)
       if (s.kind === 'cluster' && s.clusterMeta) {
         this.drawTeamRuntimeEmblem(ctx, b.x, b.y, b.r, s.clusterMeta.runtimeMix, 'orb');
 
         // Crisp member count badge tucked neatly on the outer bottom-right rim so it never blocks the logo
         const badgeText = String(s.clusterMeta.memberCount);
-        ctx.font = `700 10.5px ${C.mono}`;
-        const bw = Math.max(17, ctx.measureText(badgeText).width + 8);
+        const badgeFont = `700 10.5px ${C.mono}`;
+        ctx.font = badgeFont;
+        const bw = Math.max(17, this.measureTextCached(ctx, badgeFont, badgeText) + 8);
         const bh = 16;
         const bx = b.x + b.r * 0.82;
         const by = b.y + b.r * 0.82;
@@ -4384,6 +5413,50 @@ export class NeuralForceGraph {
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText('+', b.x, b.y + 0.5);
+      } else if (microDetail) {
+        // Sub-9px zoomed-out node: crisp inner dot (avoids 3000+ micro-petal arcs on 500-node overviews!)
+        const isGemini = s.runtime === 'gemini';
+        ctx.fillStyle = isGoldenNode ? '#fffdf7' : isGemini ? C.violet : isWorking ? C.ok : borderCol;
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, Math.max(2, b.r * 0.34), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (lowDetail) {
+        const isGemini = s.runtime === 'gemini';
+        const logoR = b.r * 0.48;
+        const logoColor =
+          s.killed
+            ? isGoldenNode
+              ? 'rgba(255, 245, 220, 0.84)'
+              : isGemini
+                ? this.rgba(C.violet, 0.82)
+                : C.fg2
+            : isGoldenNode
+              ? '#fffdf7'
+              : isGemini
+                ? C.violet
+                : C.fg;
+        if (isGemini) {
+          ctx.fillStyle = logoColor;
+          ctx.beginPath();
+          ctx.moveTo(b.x, b.y - logoR);
+          ctx.lineTo(b.x + logoR * 0.72, b.y);
+          ctx.lineTo(b.x, b.y + logoR);
+          ctx.lineTo(b.x - logoR * 0.72, b.y);
+          ctx.closePath();
+          ctx.fill();
+        } else {
+          ctx.strokeStyle = logoColor;
+          ctx.lineWidth = Math.max(1.2, b.r * 0.14);
+          ctx.beginPath();
+          ctx.arc(b.x, b.y, logoR * 0.78, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        if (!s.killed && (isWorking || isApproval)) {
+          ctx.beginPath();
+          ctx.arc(b.x + b.r * 0.72, b.y + b.r * 0.72, 3.8, 0, Math.PI * 2);
+          ctx.fillStyle = sc;
+          ctx.fill();
+        }
       } else {
         const isGemini = s.tier === 'coordinator' || s.runtime === 'gemini';
         const logoR = b.r * (isGemini ? 0.58 : 0.63);
@@ -4435,7 +5508,7 @@ export class NeuralForceGraph {
       }
 
       // Micro signal badges around top-right / top-left (minimal, zero clutter)
-      if (!dim && s.kind === 'actor') {
+      if (!dim && !microDetail && s.kind === 'actor') {
         let badgeOffsetY = -b.r + 1;
         const badgeX = b.x + b.r + 5;
         ctx.textAlign = 'left';
@@ -4465,7 +5538,7 @@ export class NeuralForceGraph {
     }
 
     // ------------------------------------------------------------------------
-    // Layer 6: Foreground Team Header Pills + Collision-Smart Crisp Node Labels
+    // Layer 6: Foreground Team Header Pills (pan-invariant cache!) + Collision-Smart Crisp Node Labels
     // (Drawn AFTER all edges & node icons so team headers are NEVER obscured!)
     // ------------------------------------------------------------------------
     const placedLabels: Rect2D[] = [];
@@ -4474,6 +5547,7 @@ export class NeuralForceGraph {
     if (pendingTeamHeaders.length > 0) {
       const maxTeamFont = largeSwarm ? 19.5 : 22;
       const teamFontSize = Math.max(13, Math.min(maxTeamFont, 14 / Math.max(0.54, Math.min(1.1, this.camZ))));
+      const teamFont = `600 ${teamFontSize.toFixed(1)}px ${C.font}`;
       const iconS = teamFontSize * 0.48;
       const iconW = iconS * 2.2;
       const iconGap = 6;
@@ -4485,10 +5559,10 @@ export class NeuralForceGraph {
       >();
       const candidateInputs: TeamHeaderCandidateInput[] = [];
 
-      ctx.font = `600 ${teamFontSize.toFixed(1)}px ${C.font}`;
+      ctx.font = teamFont;
       for (const ph of pendingTeamHeaders) {
         const labelText = `#${ph.team.id}${ph.team.pastCount > 0 ? ` (+${ph.team.pastCount} past)` : ''} ▾`;
-        const textW = ctx.measureText(labelText).width;
+        const textW = this.measureTextCached(ctx, teamFont, labelText);
         const contentW = iconW + iconGap + textW;
         const pillW = contentW + 18;
         const priority =
@@ -4512,22 +5586,32 @@ export class NeuralForceGraph {
         });
       }
 
-      const coordBody = this.activeBodyById.get('coordinator');
-      const headerObstacleBodies = coordBody
-        ? [
-            ...this.activeBodies,
-            // Reserve a clean label zone directly beneath @coordinator so nearby team pills never collide with "@coordinator"
-            { x: coordBody.x, y: coordBody.y + coordBody.r + 22, r: 22 },
-            { x: coordBody.x - 36, y: coordBody.y + coordBody.r + 22, r: 14 },
-            { x: coordBody.x + 36, y: coordBody.y + coordBody.r + 22, r: 14 },
-          ]
-        : this.activeBodies;
+      // Header placement overlaps are mathematically invariant to camera pan (camX, camY)!
+      // Cache using world-origin camera {x:0, y:0, z:camZ} so panning & ambient pulses do ZERO layout work!
+      const headerCacheKey = `${this.physicsVersion}|${this.dataVersion}|${Math.round(this.camZ * 200)}|${this.hoverTeamId ?? ''}|${focusNodeId ?? ''}|${focusEdgeKey ?? ''}|${focusTaskId ?? ''}|${searchQ}`;
+      let placements: TeamHeaderPlacementResult[];
+      if (this.cachedHeaderKey === headerCacheKey) {
+        placements = this.cachedHeaderPlacements;
+      } else {
+        const coordObstacle = this.activeBodyById.get('coordinator');
+        const headerObstacleBodies = coordObstacle
+          ? [
+              ...this.activeBodies,
+              // Reserve a clean label zone directly beneath @coordinator so nearby team pills never collide with "@coordinator"
+              { x: coordObstacle.x, y: coordObstacle.y + coordObstacle.r + 22, r: 22 },
+              { x: coordObstacle.x - 36, y: coordObstacle.y + coordObstacle.r + 22, r: 14 },
+              { x: coordObstacle.x + 36, y: coordObstacle.y + coordObstacle.r + 22, r: 14 },
+            ]
+          : this.activeBodies;
 
-      const placements = resolveTeamHeaderPlacements(candidateInputs, headerObstacleBodies, {
-        x: this.camX,
-        y: this.camY,
-        z: this.camZ,
-      });
+        placements = resolveTeamHeaderPlacements(candidateInputs, headerObstacleBodies, {
+          x: 0,
+          y: 0,
+          z: this.camZ,
+        });
+        this.cachedHeaderKey = headerCacheKey;
+        this.cachedHeaderPlacements = placements;
+      }
 
       // Draw non-hovered first, hovered/targeted on top
       const drawOrder = [...placements].sort((a, b) => {
@@ -4536,26 +5620,61 @@ export class NeuralForceGraph {
         return Number(Boolean(pa?.teamHovered || pa?.team.targetedNow)) - Number(Boolean(pb?.teamHovered || pb?.team.targetedNow));
       });
 
+      const simpleHeaderEmblem = massiveGraph && this.camZ < 0.5;
       for (const pl of drawOrder) {
         const ph = pendingById.get(pl.teamId);
         if (!ph) continue;
+        const wr = pl.worldRect;
+        if (
+          wr.x + wr.w < viewMinX ||
+          wr.x > viewMaxX ||
+          wr.y + wr.h < viewMinY ||
+          wr.y > viewMaxY
+        ) {
+          continue;
+        }
         const isActive = ph.teamHovered || ph.team.targetedNow;
         const startX = pl.x - ph.contentW / 2;
 
         ctx.save();
         ctx.globalAlpha = ph.teamDim ? 0.22 : 1;
-        ctx.font = `600 ${teamFontSize.toFixed(1)}px ${C.font}`;
+        ctx.font = teamFont;
         ctx.textBaseline = 'middle';
 
         // Crisp subtle pill backdrop so foreground team headers stay readable over dense graphs
         ctx.fillStyle = this.rgba(C.card, isActive ? 0.96 : 0.86);
         ctx.strokeStyle = this.rgba(ph.tCol, isActive ? 0.8 : 0.38);
         ctx.lineWidth = isActive ? 1.35 : 0.95;
-        this.roundRect(ctx, pl.worldRect.x, pl.worldRect.y, pl.worldRect.w, pl.worldRect.h, pillH / 2);
+        this.roundRect(ctx, wr.x, wr.y, wr.w, wr.h, pillH / 2);
         ctx.fill();
         ctx.stroke();
 
-        this.drawTeamRuntimeEmblem(ctx, startX + iconW / 2, pl.y, iconS, ph.team.runtimeMix, 'inline');
+        if (simpleHeaderEmblem && !isActive) {
+          const ex = startX + iconW / 2;
+          const ey = pl.y;
+          if (ph.team.runtimeMix === 'gemini') {
+            ctx.fillStyle = C.violet;
+            ctx.beginPath();
+            ctx.arc(ex, ey, iconS * 0.72, 0, Math.PI * 2);
+            ctx.fill();
+          } else if (ph.team.runtimeMix === 'codex') {
+            ctx.fillStyle = C.fg;
+            ctx.beginPath();
+            ctx.arc(ex, ey, iconS * 0.68, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.fillStyle = C.fg;
+            ctx.beginPath();
+            ctx.arc(ex - iconS * 0.42, ey, iconS * 0.52, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = C.violet;
+            ctx.beginPath();
+            ctx.arc(ex + iconS * 0.42, ey, iconS * 0.52, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        } else {
+          this.drawTeamRuntimeEmblem(ctx, startX + iconW / 2, pl.y, iconS, ph.team.runtimeMix, 'inline');
+        }
 
         ctx.textAlign = 'left';
         ctx.fillStyle = isActive ? ph.tCol : this.rgba(ph.tCol, 0.94);
@@ -4564,18 +5683,32 @@ export class NeuralForceGraph {
 
         this.teamHeaderHits.push({
           teamId: ph.team.id,
-          x: pl.worldRect.x,
-          y: pl.worldRect.y,
-          w: pl.worldRect.w,
-          h: pl.worldRect.h,
+          x: wr.x,
+          y: wr.y,
+          w: wr.w,
+          h: wr.h,
         });
-        placedLabels.push(pl.screenRect);
+        placedLabels.push({
+          x: pl.screenRect.x + this.camX,
+          y: pl.screenRect.y + this.camY,
+          w: pl.screenRect.w,
+          h: pl.screenRect.h,
+        });
       }
     }
 
-    // Pre-compute node icon screen-space bounds so non-forced worker labels also avoid colliding with neighboring icons
+    // Pre-compute visible node icon screen-space bounds for collision-smart worker labels
     const bodyIconRects = new Map<string, Rect2D>();
-    for (const b of this.activeBodies) {
+    for (let i = 0; i < this.activeBodies.length; i++) {
+      const b = this.activeBodies[i];
+      if (
+        b.x + b.r + 24 < viewMinX ||
+        b.x - b.r - 24 > viewMaxX ||
+        b.y + b.r + 24 < viewMinY ||
+        b.y - b.r - 24 > viewMaxY
+      ) {
+        continue;
+      }
       const sx = b.x * this.camZ + this.camX;
       const sy = b.y * this.camZ + this.camY;
       const sr = Math.max(2, b.r * this.camZ + 2);
@@ -4606,6 +5739,7 @@ export class NeuralForceGraph {
     const denseMode = this.activeBodies.length >= 26 && this.camZ < 1.15;
 
     for (const b of labelOrder) {
+      if (!bodyIconRects.has(b.id)) continue;
       const s = b.spec;
       const prio = labelPriority(b);
       const isMatch = matchesSearch(s);
@@ -4627,9 +5761,10 @@ export class NeuralForceGraph {
           ? baseFontSize + 1.5
           : baseFontSize;
       const bold = prio <= 3 || data.selectedNodeId === b.id || this.hoverNodeId === b.id;
-      ctx.font = `${bold ? '600' : '500'} ${fontSize.toFixed(1)}px ${C.font}`;
+      const labelFont = `${bold ? '600' : '500'} ${fontSize.toFixed(1)}px ${C.font}`;
+      ctx.font = labelFont;
 
-      const worldTextW = ctx.measureText(labelText).width;
+      const worldTextW = this.measureTextCached(ctx, labelFont, labelText);
       const labelY = b.y + b.r + fontSize * 0.9 + 6;
       const tw = worldTextW * this.camZ;
       const th = (fontSize + 5) * this.camZ;
@@ -5044,12 +6179,21 @@ export class NeuralForceGraph {
   private hitEdge(wx: number, wy: number): NeuralEdgeSpec | null {
     if (!this.data) return null;
     const tolerance = 13 / Math.max(0.45, this.camZ);
+    const boxPad = tolerance + 52;
     let bestEdge: NeuralEdgeSpec | null = null;
     let bestDist = tolerance;
     for (const e of this.data.edges) {
       const a = this.activeBodyById.get(e.from);
       const b = this.activeBodyById.get(e.to);
       if (!a || !b) continue;
+      if (
+        wx < Math.min(a.x, b.x) - boxPad ||
+        wx > Math.max(a.x, b.x) + boxPad ||
+        wy < Math.min(a.y, b.y) - boxPad ||
+        wy > Math.max(a.y, b.y) + boxPad
+      ) {
+        continue;
+      }
       const { mx, my } = computeQuadControl(a.x, a.y, b.x, b.y, e.hasReverse);
       const d = distToQuadratic(wx, wy, a.x, a.y, mx, my, b.x, b.y, 16);
       if (d < bestDist) {
@@ -5115,6 +6259,8 @@ export class NeuralForceGraph {
       this.dragBody.body.y = p.y;
       this.dragBody.body.vx = 0;
       this.dragBody.body.vy = 0;
+      this.physicsVersion += 1;
+      this.dirtyPaint = true;
       if (!this.frozen) this.energy = 1;
       if (this.dragMoved) this.emitHover(null);
       this.wake();
@@ -5129,6 +6275,7 @@ export class NeuralForceGraph {
       this.dragTask.task.y = p.y + this.dragTask.oy;
       this.dragTask.task.vx = 0;
       this.dragTask.task.vy = 0;
+      this.dirtyPaint = true;
       if (!this.frozen) this.energy = Math.max(this.energy, 0.7);
       if (this.dragMoved) this.emitHover(null);
       this.wake();
@@ -5141,6 +6288,7 @@ export class NeuralForceGraph {
       }
       this.camX = this.dragPan.ox + (ev.clientX - this.dragPan.sx);
       this.camY = this.dragPan.oy + (ev.clientY - this.dragPan.sy);
+      this.dirtyPaint = true;
       if (this.dragMoved) this.emitHover(null);
       this.wake();
       return;
@@ -5162,7 +6310,10 @@ export class NeuralForceGraph {
       this.hoverTeamId = ht;
       this.canvasEl.style.cursor = 'pointer';
       this.emitHover({ kind: 'team', id: ht, screenX: sx, screenY: sy });
-      if (changed) this.wake();
+      if (changed) {
+        this.dirtyPaint = true;
+        this.wake();
+      }
       return;
     }
 
@@ -5181,7 +6332,10 @@ export class NeuralForceGraph {
       this.hoverTaskToggleId = htt;
       this.canvasEl.style.cursor = 'pointer';
       this.emitHover({ kind: 'task', id: htt, screenX: sx, screenY: sy });
-      if (changed) this.wake();
+      if (changed) {
+        this.dirtyPaint = true;
+        this.wake();
+      }
       return;
     }
 
@@ -5200,7 +6354,10 @@ export class NeuralForceGraph {
       this.hoverTaskToggleId = null;
       this.canvasEl.style.cursor = 'pointer';
       this.emitHover({ kind: 'node', id: hb.id, screenX: sx, screenY: sy });
-      if (changed) this.wake();
+      if (changed) {
+        this.dirtyPaint = true;
+        this.wake();
+      }
       return;
     }
 
@@ -5219,7 +6376,10 @@ export class NeuralForceGraph {
       this.hoverTaskId = hTask.id;
       this.canvasEl.style.cursor = 'pointer';
       this.emitHover({ kind: 'task', id: hTask.id, screenX: sx, screenY: sy });
-      if (changed) this.wake();
+      if (changed) {
+        this.dirtyPaint = true;
+        this.wake();
+      }
       return;
     }
 
@@ -5238,7 +6398,10 @@ export class NeuralForceGraph {
       this.hoverTaskToggleId = null;
       this.canvasEl.style.cursor = 'pointer';
       this.emitHover({ kind: 'edge', id: he.key, screenX: sx, screenY: sy });
-      if (changed) this.wake();
+      if (changed) {
+        this.dirtyPaint = true;
+        this.wake();
+      }
       return;
     }
 
@@ -5256,6 +6419,7 @@ export class NeuralForceGraph {
     this.canvasEl.style.cursor = 'grab';
     if (hadHover) {
       this.emitHover(null);
+      this.dirtyPaint = true;
       this.wake();
     }
   }
@@ -5305,6 +6469,7 @@ export class NeuralForceGraph {
       this.hoverTaskId = null;
       this.hoverTaskToggleId = null;
       this.emitHover(null);
+      this.dirtyPaint = true;
       this.wake();
     }
   }
@@ -5355,6 +6520,7 @@ export class NeuralForceGraph {
     this.camZ = nz;
     this.camX = mx - wx * nz;
     this.camY = my - wy * nz;
+    this.dirtyPaint = true;
     this.cb.onZoomChange(Math.round(nz * 100));
     this.wake();
   }
@@ -5523,26 +6689,31 @@ export class NeuralForceGraph {
   }
 
   private drawCodexLogo(ctx: CanvasRenderingContext2D, x: number, y: number, r: number, color: string): void {
-    // Exact 6-petal OpenAI / Codex interlocking blossom around an inner regular hexagon
+    // Exact 6-petal OpenAI / Codex interlocking blossom rendered in ONE batched path (6x fewer stroke/save calls!)
     const a = r * 0.34;
     const c = a * Math.sqrt(3);
     const hexY = a / Math.sqrt(3);
     ctx.save();
-    ctx.translate(x, y);
     ctx.strokeStyle = color;
     ctx.lineWidth = Math.max(1.15, r * 0.185);
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
+    ctx.beginPath();
     for (let i = 0; i < 6; i++) {
-      ctx.save();
-      ctx.rotate((i * Math.PI) / 3);
-      ctx.beginPath();
-      ctx.moveTo(-a, hexY);
-      ctx.lineTo(-a, -c);
-      ctx.arc(0, -c, a, Math.PI, 0, false);
-      ctx.stroke();
-      ctx.restore();
+      const cos = CODEX_PETAL_COS[i];
+      const sin = CODEX_PETAL_SIN[i];
+      const ang = CODEX_PETAL_ANGLES[i];
+      const sx = x + (-a * cos - hexY * sin);
+      const sy = y + (-a * sin + hexY * cos);
+      const lx = x + (-a * cos + c * sin);
+      const ly = y + (-a * sin - c * cos);
+      const acx = x + c * sin;
+      const acy = y - c * cos;
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(lx, ly);
+      ctx.arc(acx, acy, a, Math.PI + ang, Math.PI * 2 + ang, false);
     }
+    ctx.stroke();
     ctx.restore();
   }
 

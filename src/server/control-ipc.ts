@@ -36,6 +36,7 @@ const standbyFilters = z.object({
 const controlOptions = z.object({
   removeWorktree: z.boolean(), forceDeleteBranch: z.boolean(), forceDeleteBranches: z.boolean(),
   dryRun: z.boolean(), force: z.boolean(), squash: z.boolean(), removeBranch: z.boolean(),
+  allowNativeSubagents: z.boolean(),
 }).partial();
 const shareDeps = z.enum(['junction', 'node_path', 'none']);
 const gate = z.object({
@@ -233,6 +234,11 @@ export class ControlIpcServer {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (method === 'GET' && path === '/health') {
         sendJson(res, 200, { ok: true, pid: process.pid });
+        return;
+      }
+
+      if (method === 'GET' && path === '/debug') {
+        sendJson(res, 200, this.orchestrator.getDebugDiagnostics());
         return;
       }
 
@@ -754,6 +760,14 @@ export class ControlIpcServer {
           result = await this.orchestrator.cleanupWorktree({ swarmId, worker, forceDeleteBranch });
         } else if (action === 'refresh_quota') {
           result = await this.orchestrator.refreshQuota(true);
+        } else if (action === 'recheck_runtimes') {
+          const rt = body.runtime === 'codex' || body.runtime === 'gemini' ? body.runtime : 'all';
+          result = await this.orchestrator.recheckRuntimes({ runtime: rt, refreshQuota: true });
+        } else if (action === 'set_debug_settings') {
+          const settings = this.orchestrator.updateDebugSettings({
+            allowNativeSubagents: Boolean(body.allowNativeSubagents),
+          });
+          result = { settings, diagnostics: this.orchestrator.getDebugDiagnostics() };
         } else if (action === 'archive' && swarmId) {
           result = this.orchestrator.archiveSwarm(swarmId, body.archived !== false);
         } else if (action === 'set_group') {

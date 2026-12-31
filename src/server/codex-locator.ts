@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { CodexBinaryInfo } from './types.js';
+import type { CodexBinaryInfo, RuntimeProbeCandidate } from './types.js';
 
 interface ParsedVersion {
   major: number;
@@ -35,21 +35,46 @@ export function compareVersions(a: ParsedVersion, b: ParsedVersion): number {
   return a.raw.localeCompare(b.raw);
 }
 
-function probeBinary(binPath: string): { version: ParsedVersion; isCmdShim: boolean } | null {
+function probeBinary(binPath: string, source: string): {
+  probed: { version: ParsedVersion; isCmdShim: boolean } | null;
+  candidate: RuntimeProbeCandidate;
+} {
   const isCmdShim = process.platform === 'win32' && /\.(cmd|bat|ps1)$/i.test(binPath);
+  const t0 = Date.now();
   try {
     const out = execFileSync(isCmdShim ? `"${binPath}"` : binPath, ['--version'], {
       encoding: 'utf8',
-      timeout: 5000,
+      timeout: 8000,
       windowsHide: true,
       shell: isCmdShim,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+    const elapsedMs = Date.now() - t0;
     const parsed = parseCodexVersion(out);
-    if (!parsed) return null;
-    return { version: parsed, isCmdShim };
-  } catch {
-    return null;
+    if (!parsed) {
+      return {
+        probed: null,
+        candidate: {
+          path: binPath, source, ok: false, version: null,
+          error: `Unrecognized --version output: ${out.trim().slice(0, 80) || '(empty)'}`,
+          elapsedMs,
+        },
+      };
+    }
+    return {
+      probed: { version: parsed, isCmdShim },
+      candidate: { path: binPath, source, ok: true, version: parsed.raw, error: null, elapsedMs },
+    };
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    return {
+      probed: null,
+      candidate: {
+        path: binPath, source, ok: false, version: null,
+        error: (e.code ? `${e.code}: ` : '') + (e.message ? e.message.slice(0, 160) : 'probe failed'),
+        elapsedMs: Date.now() - t0,
+      },
+    };
   }
 }
 
@@ -159,21 +184,35 @@ function collectCandidatePaths(): Array<{ path: string; source: string; priority
 }
 
 let cachedBinary: CodexBinaryInfo | null = null;
+let cachedAtIso: string | null = null;
+let lastCodexCandidates: RuntimeProbeCandidate[] = [];
+
+export function getCodexProbeDiagnostics(): { checkedAt: string | null; candidates: RuntimeProbeCandidate[] } {
+  return { checkedAt: cachedAtIso, candidates: [...lastCodexCandidates] };
+}
 
 export function locateCodexBinary(forceRefresh = false): CodexBinaryInfo {
   if (cachedBinary && !forceRefresh) return cachedBinary;
 
+  const checked: RuntimeProbeCandidate[] = [];
   // Explicit CODEX_BIN override takes precedence if valid
-  if (process.env.CODEX_BIN && existsSync(process.env.CODEX_BIN)) {
-    const probed = probeBinary(process.env.CODEX_BIN);
-    if (probed) {
-      cachedBinary = {
-        path: process.env.CODEX_BIN,
-        version: probed.version.raw,
-        source: 'env:CODEX_BIN',
-        isCmdShim: probed.isCmdShim,
-      };
-      return cachedBinary;
+  if (process.env.CODEX_BIN) {
+    if (existsSync(process.env.CODEX_BIN)) {
+      const res = probeBinary(process.env.CODEX_BIN, 'env:CODEX_BIN');
+      checked.push(res.candidate);
+      if (res.probed) {
+        cachedBinary = {
+          path: process.env.CODEX_BIN,
+          version: res.probed.version.raw,
+          source: 'env:CODEX_BIN',
+          isCmdShim: res.probed.isCmdShim,
+        };
+        cachedAtIso = new Date().toISOString();
+        lastCodexCandidates = checked;
+        return cachedBinary;
+      }
+    } else {
+      checked.push({ path: process.env.CODEX_BIN, source: 'env:CODEX_BIN', ok: false, version: null, error: 'File does not exist' });
     }
   }
 
@@ -186,8 +225,10 @@ export function locateCodexBinary(forceRefresh = false): CodexBinaryInfo {
   } | null = null;
 
   for (const cand of candidates) {
-    const probed = probeBinary(cand.path);
-    if (!probed) continue;
+    const res = probeBinary(cand.path, cand.source);
+    checked.push(res.candidate);
+    if (!res.probed) continue;
+    const probed = res.probed;
     let mtime = 0;
     try {
       mtime = statSync(cand.path).mtimeMs;
@@ -217,6 +258,8 @@ export function locateCodexBinary(forceRefresh = false): CodexBinaryInfo {
     }
   }
 
+  cachedAtIso = new Date().toISOString();
+  lastCodexCandidates = checked;
   if (!best) {
     throw new Error(
       'Could not find a working `codex` CLI binary. Install with `npm i -g @openai/codex@latest` or set CODEX_BIN.',

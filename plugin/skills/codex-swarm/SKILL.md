@@ -16,7 +16,7 @@ You are `@coordinator` (Gemini), the Root of this swarm. Use the `agy-codex-swar
 ## Two-Surface UI Model
 
 - Open [Codex Swarm](sidecar://agy-codex-swarms/board/) for Board channel tabs, the Members org tree, Inspector diffs, Progress Reports and the Graph of nested teams and docked overseers.
-- **Global Left-Sidebar Tab (`Codex Swarms`):** Fleet-level Command Center across *all* conversations (active swarms, `#group` worker badges, Global Graph Fleet Map & Grid, system alerts, global Approvals Inbox, storage stats, and slide-over Inspect drawer).
+- **Global Left-Sidebar Tab (`Codex Swarms`):** Fleet-level Command Center across *all* conversations (active swarms, `#group` worker badges, Global Graph Fleet Map & Grid, Usage & Drain analytics, **Customization** tab for user-specific `.md` instruction sets, **Debug** tab with runtime re-check diagnostics, system alerts, global Approvals Inbox, storage stats, and slide-over Inspect drawer).
 
 ## Workflow
 
@@ -33,7 +33,11 @@ Use the published parameter names. Strict schemas reject unknown keys, including
 2. **Mandatory footer while a swarm exists:** At the very bottom of every reply while this chat has a swarm with any live (non-killed) workers, append a single compact status + navigation line:
    `Swarm "<title>": <working/standby/approval counts> · [Codex Swarm](sidecar://agy-codex-swarms/board/)`
    Omit it once all workers are killed.
-3. Call `codex_swarm_models` if you need to check available runtimes, model IDs, or supported reasoning efforts. Follow the **Model Selection Policy** below rather than falling back to deprecated or older tiers.
+3. Call `codex_swarm_models` if you need to check available runtimes, model IDs, or supported reasoning efforts (pass `refresh: true` to force re-probing `codex` and `agy` if a CLI missed startup discovery). Follow the **Model Selection Policy** below rather than falling back to deprecated or older tiers.
+4. **User Custom Instruction Sets (Orchestrator & Sub-Orchestrator Only):** Users can define reusable local `.md` instruction sets (custom team roles, strategies, workflows, checklists) in Control Center → **Customization**.
+   - **`mandatory`** files are injected directly on `codex_swarm_init` (and into `sub_orchestrator` instructions) — always follow them.
+   - **`optional`** files are listed by title/trigger only — call `codex_swarm_customizations(action="list", query="...")` and `action="read"` **only** for files relevant to the current task so context stays clean.
+   - Call `action="expand"` only on files marked `allow_model_expand`, or `action="create"` when enabled by the user (model-created files start as `optional`). Sub-orchestrators access the same store via `team_customizations`; standard workers and overseers have no access.
 
 ### 2. Decompose Work into Groups and Spawn Workers
 Call `codex_swarm_add` for each member or sharded group.
@@ -49,7 +53,7 @@ Call `codex_swarm_add` for each member or sharded group.
   - **Codex — `gpt-6.3-astra` (Main default · Default `effort: "xhigh"`):**
     - Default workhorse for direct code implementation, multi-file refactors, tricky debugging, complex deep reasoning, math, and **research** (including novel search and deep research).
     - **Best-in-class multimodal & visual intelligence:** Native image, video, and audio understanding — the strongest vision of all available agents. Actively leverage its vision, video, and image understanding whenever tasks involve UI layouts, screenshots, rendered frames, visual artifacts, shaders, **design**, **motion design**, or **3D work** (pair with `completion_gate` and `swarm_inspect_artifact(..., include_image=true)` for visual verification loops).
-    - **`effort: "ultra"`:** Escalate to `ultra` for high-complexity tasks that demand thorough, exhaustive execution and deep verification. (Note: `ultra` enables Codex's deeper/proactive execution mode — reserve it for genuinely complex tasks rather than routine work.)
+    - **`effort: "ultra"` (and `max` / `persistent`):** Escalate to `ultra` for high-complexity tasks that demand thorough, exhaustive execution and deep verification. Codex's native `multi_agent` is disabled per-thread by default (user toggle in Control Center → **Debug**); instead, Codex `worker` and `sub_orchestrator` agents on `max`/`ultra`/`persistent` get native `deep_*` tools to spawn up to 4 tracked `deep-worker`s on a private `deep:<parent>` channel (read-only in parent's `cwd` by default, optional `workspace: "worktree"` with `pull_into_parent`, optional `fork_context: true`, counted in `max_total_workers`, non-nesting, auto-cleaned on parent kill/recycle/handoff).
     - **`service_tier: "fast"` (`/fast` mode — 2× quota consumption):**
       - Never use for normal tasks; reserve strictly for **urgent, critical time-sensitive** work.
       - Autonomous activation is permitted **only** if live quota telemetry (`codex_swarm_status`) confirms the user is on a **Pro 200** (`pro` / `promax`) subscription **and** has **over 50% quota remaining** across active windows.
@@ -92,7 +96,7 @@ node dist/server/wait-watcher.mjs --swarm-id swarm-example --since-seq 42 --time
 The watcher reads the local control endpoint from `control.json`. Use `--data-dir` for a custom location. Optional filters include `--workers api,qa`, `--channel api`, `--leads-only` and `--wait-for-all-idle`. Timeout defaults to 300 seconds and caps at 1800. Without `--json` it prints a compact summary. Read from the **previous** cursor to retrieve messages before advancing to the returned head.
 
 ### 5. Steer, Channel-Scope, Compact, Hot-Swap Models, and Approve
-- Coordinator reads and waits include all channels by default. Use `channel: "backend"` for one team or `leads_only: true` for root channels and escalations. Waits retain `@coordinator` mentions and report hidden team counts. Wait and status omit killed workers by default. Set `include_killed: true` for their history.
+- Coordinator reads and waits include all team/main channels by default, while hiding internal `deep:*` channels unless `include_deep: true` or `channel: "deep:<parent>"` is passed (the Board UI also provides a **Deep chatter** toggle). Use `channel: "backend"` for one team or `leads_only: true` for root channels and escalations. Waits retain `@coordinator` mentions and report hidden team counts. Wait and status omit killed workers by default. Set `include_killed: true` for their history.
 - Use `codex_swarm_post` with `channel: "leads"` for cross-team decisions, `"overseer"` for private oversight, a group ID for team discussion or `"main"` for announcements. Mention `@<worker>`, `@#<group>`, `@<shard-prefix>` or `@all` within the channel's audience.
 - Adjust delegation policy with `codex_swarm_control(action="set_hierarchy", hierarchy=...)` or change an assistant's permissions with `codex_swarm_control(action="set_overseer_mode", worker="<name>", overseer_mode="advisory")`.
 - Steer an active worker mid-turn via `codex_swarm_control(action="steer", worker="<name>", text="...")`.

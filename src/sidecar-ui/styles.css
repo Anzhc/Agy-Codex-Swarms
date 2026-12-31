@@ -4117,3 +4117,20 @@ option { background-color: var(--bg-2); color: var(--fg); }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 
 .toast { position: fixed; bottom: 16px; right: 16px; background: var(--bg-3); color: var(--fg); border: 1px solid var(--border-2); border-radius: 8px; padding: 8px 12px; font-size: 12px; z-index: 50; }
+
+.pill-deep {
+  color: #22d3ee;
+  background: color-mix(in srgb, #22d3ee 14%, transparent);
+  border-color: color-mix(in srgb, #22d3ee 42%, transparent);
+}
+.member-card.is-deep {
+  border-left: 3px solid color-mix(in srgb, #22d3ee 65%, transparent);
+  background: color-mix(in srgb, #22d3ee 4%, var(--bg-2));
+}
+.member-card.is-deep.is-nested {
+  margin-left: 14px;
+}
+.sw-switch input:focus-visible + .sw-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

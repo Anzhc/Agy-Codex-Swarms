@@ -108,12 +108,48 @@ function runtimePill(m: SwarmMember, mixed: boolean): string {
   return mixed ? '<span class="pill pill-codex">Codex</span>' : '';
 }
 
+function isDeepChannelId(id?: string | null): boolean {
+  return Boolean(id && id.startsWith('deep:'));
+}
+
 function tierPill(m: SwarmMember): string {
   if (tierOf(m) === 'sub_orchestrator') return '<span class="pill pill-lead">lead</span>';
+  if (tierOf(m) === 'deep_worker') return '<span class="pill pill-deep">deep</span>';
   if (tierOf(m) === 'overseer') {
     return `<span class="pill pill-overseer">overseer · ${esc(m.overseerMode ?? 'read_only')}</span>`;
   }
   return '';
+}
+
+function orderMembersWithDeep(members: SwarmMember[]): Array<{ member: SwarmMember; nestedUnderParent: boolean }> {
+  const deepByParent = new Map<string, SwarmMember[]>();
+  const topLevel: SwarmMember[] = [];
+  for (const m of members) {
+    if (tierOf(m) === 'deep_worker' && m.parent) {
+      const list = deepByParent.get(m.parent) ?? [];
+      list.push(m);
+      deepByParent.set(m.parent, list);
+    } else {
+      topLevel.push(m);
+    }
+  }
+  const placed = new Set<string>();
+  const out: Array<{ member: SwarmMember; nestedUnderParent: boolean }> = [];
+  for (const m of topLevel) {
+    out.push({ member: m, nestedUnderParent: false });
+    placed.add(m.name);
+    const kids = deepByParent.get(m.name);
+    if (kids) {
+      for (const kid of kids) {
+        out.push({ member: kid, nestedUnderParent: true });
+        placed.add(kid.name);
+      }
+    }
+  }
+  for (const m of members) {
+    if (!placed.has(m.name)) out.push({ member: m, nestedUnderParent: false });
+  }
+  return out;
 }
 
 function basePill(m: SwarmMember): string {
@@ -148,6 +184,7 @@ const state: {
   boardToFilter: string;
   boardGroupFilter: string;
   boardChannelFilter: string;
+  boardShowDeep: boolean;
   boardRenderLimit: number;
   boardRenderSig: string;
   collapsedTeams: Set<string>;
@@ -224,6 +261,7 @@ const state: {
   boardToFilter: '',
   boardGroupFilter: '',
   boardChannelFilter: '',
+  boardShowDeep: false,
   boardRenderLimit: BOARD_CHUNK_SIZE,
   boardRenderSig: '',
   collapsedTeams: new Set<string>(),
@@ -834,6 +872,9 @@ function applySnapshot(snap: SidecarSnapshot): void {
     const msInput = document.getElementById('members-search') as HTMLInputElement | null;
     if (msInput) msInput.value = '';
     state.boardChannelFilter = '';
+    state.boardShowDeep = false;
+    const bsdInput = document.getElementById('board-show-deep') as HTMLInputElement | null;
+    if (bsdInput) bsdInput.checked = false;
     state.collapsedTeams.clear();
     state.collapsedTasks.clear();
     state.workerDetail = null;
@@ -1002,6 +1043,7 @@ function renderApprovals(): void {
 
 function channelColor(swarm: Swarm, id: string): string {
   if (!id) return 'var(--accent)';
+  if (isDeepChannelId(id)) return '#22d3ee';
   if (id === 'main') return 'var(--fg-3)';
   if (id === 'leads') return 'var(--gold)';
   if (id === 'overseer') return 'var(--violet)';
@@ -1014,6 +1056,12 @@ function broadcastTo(msg: BoardMessage, member: SwarmMember, hierarchical?: bool
   if (!msg.all || msg.agent === member.name) return false;
   const hist = getReplayStatesForMsg(msg)?.[member.name];
   const tier = hist?.tier ?? tierOf(member);
+  const parent = hist?.parent ?? member.parent;
+  if (isDeepChannelId(msg.channel)) {
+    const owner = msg.channel!.slice('deep:'.length);
+    return member.name.toLowerCase() === owner || (tier === 'deep_worker' && parent?.toLowerCase() === owner);
+  }
+  if (tier === 'deep_worker') return false;
   if (tier === 'overseer' || isObserverRole(member.role)) return true;
   if (msg.channel === 'overseer') return false;
   if (msg.channel === 'leads') return tier === 'sub_orchestrator';
@@ -1021,11 +1069,25 @@ function broadcastTo(msg: BoardMessage, member: SwarmMember, hierarchical?: bool
 }
 
 function renderChannels(swarm: Swarm): void {
-  const channels = swarm.channels ?? [];
+  const allChannels = swarm.channels ?? [];
+  const deepCount = swarm.messages.filter((m) => isDeepChannelId(m.channel)).length;
+  const hasDeep = allChannels.some((ch) => isDeepChannelId(ch.id)) || deepCount > 0;
+  const deepWrap = $('board-show-deep-wrap');
+  deepWrap.classList.toggle('hidden', !hasDeep);
+  if (hasDeep) {
+    $('board-show-deep-label').textContent = deepCount > 0 ? `Deep (${deepCount})` : 'Deep';
+  }
+  const channels = state.boardShowDeep
+    ? allChannels
+    : allChannels.filter((ch) => !isDeepChannelId(ch.id));
+  if (!state.boardShowDeep && isDeepChannelId(state.boardChannelFilter)) {
+    state.boardChannelFilter = '';
+  }
   const bar = $('board-channels');
   const visible = channels.length > 1 || Boolean(swarm.hierarchical);
   bar.classList.toggle('hidden', !visible);
   const selected = state.boardChannelFilter;
+  const visibleTotalCount = state.boardShowDeep ? swarm.messages.length : swarm.messages.length - deepCount;
   const tab = (id: string, count: number, label: string) => `
     <button type="button" role="tab" class="gchip" data-board-channel="${esc(id)}"
       aria-selected="${id === selected}" style="--channel:${esc(channelColor(swarm, id))}" title="${esc(label)}">
@@ -1033,7 +1095,7 @@ function renderChannels(swarm: Swarm): void {
       <span class="gcnt">${count}</span>
     </button>`;
   const html = visible
-    ? tab('', swarm.messages.length, 'All posts') + channels.map((ch) => tab(ch.id, ch.count, ch.label)).join('')
+    ? tab('', visibleTotalCount, 'All posts') + channels.map((ch) => tab(ch.id, ch.count, ch.label)).join('')
     : '';
   if (bar.innerHTML !== html) bar.innerHTML = html;
 
@@ -1100,7 +1162,9 @@ function renderBoard(): void {
   const tf = state.boardToFilter;
   const gf = state.boardGroupFilter;
   const filtered = swarm.messages.filter((m) => {
-    if (state.boardChannelFilter && (m.channel || 'main') !== state.boardChannelFilter) return false;
+    const ch = m.channel || 'main';
+    if (!state.boardShowDeep && isDeepChannelId(ch) && state.boardChannelFilter !== ch) return false;
+    if (state.boardChannelFilter && ch !== state.boardChannelFilter) return false;
     if (ff && m.agent !== ff) return false;
     if (tf) {
       if (tf === '__all__') {
@@ -1148,6 +1212,7 @@ function renderBoard(): void {
     renderLimit,
     state.loadingEarlier,
     state.boardChannelFilter,
+    state.boardShowDeep,
     ff,
     tf,
     gf,
@@ -1327,7 +1392,7 @@ function handoffButton(m: SwarmMember): string {
   return `<button class="btn btn-sm" data-worker-act="handoff" data-worker="${esc(m.name)}">Handoff</button>`;
 }
 
-const GENERIC_ROLES = new Set(['worker', 'sub_orchestrator', 'overseer', 'coordinator', 'lead']);
+const GENERIC_ROLES = new Set(['worker', 'sub_orchestrator', 'overseer', 'coordinator', 'lead', 'deep-worker', 'deep_worker']);
 
 function shortBranchLabel(branch: string): string {
   const parts = branch.split('/');
@@ -1346,16 +1411,17 @@ function memberStatusLabel(m: SwarmMember): { text: string; cls: string } {
 function renderMemberCardHtml(
   m: SwarmMember,
   groups: SwarmGroup[],
-  opts: { showGroupPill: boolean; teamColor?: string; isLead?: boolean; parentLead?: string | null },
+  opts: { showGroupPill: boolean; teamColor?: string; isLead?: boolean; parentLead?: string | null; nestedUnderParent?: boolean },
 ): string {
   const gate = m.gateStatus ?? (m.completionGate ? 'pending' : null);
   const isWorking = m.status === 'working' || m.status === 'starting';
   const isGem = runtimeOf(m) === 'gemini';
+  const isDeep = tierOf(m) === 'deep_worker';
   const ctxUsed = m.tokenUsage?.contextUsed ?? m.tokenUsage?.total ?? 0;
   const ctxMax = m.tokenUsage?.contextMax ?? null;
   const ctxPct = ctxMax && ctxMax > 0 ? Math.min(100, Math.round((ctxUsed / ctxMax) * 100)) : null;
   const ctxCol =
-    ctxPct !== null && ctxPct >= 85 ? 'var(--err)' : ctxPct !== null && ctxPct >= 65 ? 'var(--warn)' : 'var(--ok)';
+    ctxPct !== null && ctxPct >= 85 ? 'var(--err)' : ctxPct !== null && ctxPct >= 65 ? 'var(--warn)' : isDeep ? '#22d3ee' : 'var(--ok)';
   const ctxToneCls =
     ctxPct !== null && ctxPct >= 85 ? ' is-err' : ctxPct !== null && ctxPct >= 65 ? ' is-warn' : '';
   const grpCol = groupColorOf(groups, m.group);
@@ -1370,6 +1436,8 @@ function renderMemberCardHtml(
     m.status === 'needs_approval' ? 'is-approval' : '',
     m.status === 'errored' ? 'is-errored' : '',
     opts.isLead ? 'is-lead' : '',
+    isDeep ? 'is-deep' : '',
+    opts.nestedUnderParent ? 'is-nested' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -1576,12 +1644,13 @@ function renderMembers(): void {
     state.membersVisibleGroupKeys = [];
     collapseAllBtn.classList.add('hidden');
     container.className = 'members-list is-flat';
-    container.innerHTML = list
-      .map((m) =>
+    container.innerHTML = orderMembersWithDeep(list)
+      .map(({ member: m, nestedUnderParent }) =>
         renderMemberCardHtml(m, groups, {
           showGroupPill: true,
           teamColor: m.group ? groupColorOf(groups, m.group) : undefined,
           isLead: tierOf(m) === 'sub_orchestrator',
+          nestedUnderParent,
         }),
       )
       .join('');
@@ -1598,7 +1667,8 @@ function renderMembers(): void {
     const collapsed = state.membersCollapsedGroups.has(key);
     const strategy = group?.mergeStrategy;
     const lead = group ? teamLead(members, group) : undefined;
-    const ordered = lead ? [lead, ...members.filter((m) => m !== lead)] : members;
+    const leadFirst = lead ? [lead, ...members.filter((m) => m !== lead)] : members;
+    const ordered = orderMembersWithDeep(leadFirst);
     const isSolo = collapsed || ordered.length === 1;
     const secWorking = members.filter((m) => !m.killed && (m.status === 'working' || m.status === 'starting')).length;
     const secErr = members.filter((m) => !m.killed && (m.status === 'errored' || m.status === 'needs_approval')).length;
@@ -1627,12 +1697,13 @@ function renderMembers(): void {
             ? ''
             : `<div class="member-grid${ordered.length === 1 ? ' is-single' : ''}">
                 ${ordered
-                  .map((m) =>
+                  .map(({ member: m, nestedUnderParent }) =>
                     renderMemberCardHtml(m, groups, {
                       showGroupPill: showGroupPillOnCard,
                       teamColor: color,
                       isLead: m === lead || tierOf(m) === 'sub_orchestrator',
                       parentLead: lead?.name ?? null,
+                      nestedUnderParent,
                     }),
                   )
                   .join('')}
@@ -4124,6 +4195,7 @@ function renderGraph(): void {
     const members = teamMembersById.get(tm.id) ?? [];
     const anySender = members.some((m) => m.name === activeSender);
     const anyTarget = members.some((m) => activeDirectTargets.has(m.name) || activeGroupTargets.has(m.name));
+    const allKilled = members.length > 0 ? members.every((m) => m.killed) : tm.pastCount > 0;
     nodes.push({
       id: orbId,
       name: tm.id,
@@ -4133,7 +4205,7 @@ function renderGraph(): void {
       parent: 'coordinator',
       teamId: tm.id,
       teamColor: tm.color,
-      status: tm.approvalCount > 0 ? 'needs_approval' : tm.workingCount > 0 ? 'working' : tm.errorCount > 0 ? 'errored' : 'waiting',
+      status: allKilled ? 'killed' : tm.approvalCount > 0 ? 'needs_approval' : tm.workingCount > 0 ? 'working' : tm.errorCount > 0 ? 'errored' : 'waiting',
       model: '',
       effort: '',
       focus: tm.description || tm.label,
@@ -4145,7 +4217,7 @@ function renderGraph(): void {
       contextMax: null,
       totalTokens: 0,
       presentAtStep: true,
-      killed: false,
+      killed: allKilled,
       isActiveSender: anySender,
       isActiveTarget: anyTarget || tm.targetedNow,
       isActiveGroupTarget: tm.targetedNow,
@@ -4365,7 +4437,7 @@ function renderGraph(): void {
 
   // Also add outer Task Tabulas for solo unassigned task workers (flat swarms without groups)
   for (const m of visible) {
-    if (!isTaskMember(m) || teamIds.get(m.name)) continue;
+    if (!isTaskMember(m) || tierOf(m) === 'deep_worker' || teamIds.get(m.name)) continue;
     const focusText = (m.focus || '').trim();
     if (!focusText && !m.role) continue;
     const st: NeuralTaskTabulaSpec['status'] =
@@ -6052,6 +6124,14 @@ function wireEvents(): void {
     state.boardRenderLimit = BOARD_CHUNK_SIZE;
     renderBoard();
   });
+  $<HTMLInputElement>('board-show-deep').addEventListener('change', (ev) => {
+    state.boardShowDeep = (ev.target as HTMLInputElement).checked;
+    if (!state.boardShowDeep && isDeepChannelId(state.boardChannelFilter)) {
+      state.boardChannelFilter = '';
+    }
+    state.boardRenderLimit = BOARD_CHUNK_SIZE;
+    renderBoard();
+  });
   $<HTMLInputElement>('board-follow').addEventListener('change', (ev) => {
     state.followBoard = (ev.target as HTMLInputElement).checked;
   });
@@ -6504,6 +6584,11 @@ function wireEvents(): void {
       if (!$('modal-backdrop').classList.contains('hidden')) closeModal();
       const seq = openBoardSeq.dataset.openBoardSeq;
       const msg = state.snapshot?.swarm?.messages.find((m) => String(m.seq) === seq);
+      if (msg && isDeepChannelId(msg.channel)) {
+        state.boardShowDeep = true;
+        const bsdInput = document.getElementById('board-show-deep') as HTMLInputElement | null;
+        if (bsdInput) bsdInput.checked = true;
+      }
       if (msg && state.boardChannelFilter && state.boardChannelFilter !== (msg.channel || 'main')) {
         state.boardChannelFilter = msg.channel || 'main';
       }

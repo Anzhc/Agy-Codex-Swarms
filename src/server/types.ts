@@ -11,7 +11,7 @@ export type ApprovalMode = 'auto_review' | 'never' | 'escalate';
 export type WorkspaceMode = 'inherit' | 'worktree';
 export type WakeMode = 'mentions' | 'any' | 'none';
 export type WorkerRuntime = 'codex' | 'gemini';
-export type MemberTier = 'coordinator' | 'sub_orchestrator' | 'worker' | 'overseer';
+export type MemberTier = 'coordinator' | 'sub_orchestrator' | 'worker' | 'overseer' | 'deep_worker';
 export type OverseerMode = 'read_only' | 'advisory' | 'active';
 export type MergeStrategy = 'team_branch' | 'top_level';
 export type OwnershipMode = 'warn' | 'block';
@@ -159,7 +159,7 @@ export interface HierarchyPolicy {
 export interface ChannelSummary {
   id: string;
   label: string;
-  kind: 'main' | 'leads' | 'overseer' | 'team';
+  kind: 'main' | 'leads' | 'overseer' | 'team' | 'deep';
   color?: string;
   count: number;
 }
@@ -682,6 +682,15 @@ export interface CodexBinaryInfo {
   isCmdShim: boolean;
 }
 
+export interface RuntimeProbeCandidate {
+  path: string;
+  source: string;
+  ok: boolean;
+  version?: string | null;
+  error?: string | null;
+  elapsedMs?: number;
+}
+
 export interface RuntimeBinaryInfo {
   runtime: WorkerRuntime;
   available: boolean;
@@ -690,6 +699,89 @@ export interface RuntimeBinaryInfo {
   source: string;
   isCmdShim?: boolean;
   error?: string | null;
+  checkedAt?: string | null;
+}
+
+export type CustomizationStatus = 'mandatory' | 'optional' | 'disabled';
+
+export interface CustomizationSettings {
+  allowModelCreate: boolean;
+}
+
+export interface CustomizationMeta {
+  id: string;
+  filename: string;
+  filePath: string;
+  title: string;
+  category: string;
+  when: string;
+  tags: string[];
+  status: CustomizationStatus;
+  enabled: boolean;
+  allowModelExpand: boolean;
+  updatedAt: string;
+  sizeBytes: number;
+  lineCount: number;
+}
+
+export interface CustomizationDocument extends CustomizationMeta {
+  content: string;
+  raw: string;
+}
+
+export interface DebugRuntimeSettings {
+  allowNativeSubagents: boolean;
+}
+
+export interface DebugDiagnosticsSnapshot {
+  checkedAt: string;
+  server: {
+    pid: number;
+    uptimeSec: number;
+    nodeVersion: string;
+    platform: string;
+    arch: string;
+    dataDir: string;
+    customizationsDir: string;
+    customizationsCount: number;
+    ipcUrl: string | null;
+    allowNativeSubagents: boolean;
+    envOverrides: {
+      AGY_BIN: string | null;
+      CODEX_BIN: string | null;
+    };
+  };
+  runtimes: {
+    codex: RuntimeBinaryInfo & {
+      connected: boolean;
+      pool?: {
+        controlConnected: boolean;
+        totalShards: number;
+        maxWorkersPerProcess: number;
+        shards: Array<{
+          id: string;
+          swarmId: string;
+          connected: boolean;
+          activeThreads: number;
+          startingThreads: number;
+        }>;
+      };
+      candidates?: RuntimeProbeCandidate[];
+    };
+    gemini: RuntimeBinaryInfo & {
+      connected: boolean;
+      candidates?: RuntimeProbeCandidate[];
+    };
+  };
+  storageStats: StorageStats;
+  quota: {
+    available: boolean;
+    geminiAvailable: boolean;
+    lastError: string | null;
+    geminiLastError: string | null;
+    updatedAt: string | null;
+    geminiUpdatedAt: string | null;
+  };
 }
 
 export interface MentionEdge {

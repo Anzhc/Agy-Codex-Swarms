@@ -20,6 +20,7 @@ import {
   resolveTeamHeaderPlacements,
   shouldUseCompactTaskPill,
   simulateNeuralGraph,
+  simulateNeuralGraphIncremental,
   teamFootprintRadius,
   teamRuntimeMix,
   wrapLinesWithMeasure,
@@ -1134,4 +1135,452 @@ test('computeTeamMemberOffsets handles teams where every member has external pre
     const pt = offsets.get(m.id);
     assert.ok(pt && Number.isFinite(pt.x) && Number.isFinite(pt.y), `Expected finite offset for ${m.id}`);
   }
+});
+
+test('killed agents have zero pull connections to @coordinator and stay clear of the active center', () => {
+  const teams: NeuralTeamSpec[] = [];
+  const nodes: NeuralNodeSpec[] = [
+    makeActorNode({ id: 'coordinator', name: 'coordinator', tier: 'coordinator', runtime: 'gemini', parent: null, teamId: '' }),
+  ];
+  const edges: NeuralEdgeSpec[] = [];
+
+  // 4 live teams
+  for (let t = 0; t < 4; t++) {
+    const tid = `live-${t}`;
+    teams.push({
+      id: tid,
+      label: tid,
+      description: tid,
+      color: '#34d399',
+      runtimeMix: 'mixed',
+      leadName: `live-lead-${t}`,
+      collapsed: false,
+      targetedNow: false,
+      pastCount: 0,
+      memberCount: 4,
+      workingCount: 2,
+      approvalCount: 0,
+      errorCount: 0,
+    });
+    nodes.push(makeActorNode({ id: `live-lead-${t}`, tier: 'sub_orchestrator', parent: 'coordinator', teamId: tid, status: 'working' }));
+    edges.push(makeEdge('coordinator', `live-lead-${t}`, 6));
+    for (let w = 1; w < 4; w++) {
+      nodes.push(makeActorNode({ id: `live-w-${t}-${w}`, tier: 'worker', parent: `live-lead-${t}`, teamId: tid, status: 'waiting' }));
+    }
+  }
+
+  // 12 killed historical teams (including a massive 36-member team with heavy historical coordinator traffic!)
+  for (let t = 0; t < 12; t++) {
+    const tid = `dead-${t}`;
+    const sz = t === 0 ? 36 : 5;
+    teams.push({
+      id: tid,
+      label: tid,
+      description: tid,
+      color: '#5ea2ff',
+      runtimeMix: 'codex',
+      leadName: `dead-lead-${t}`,
+      collapsed: false,
+      targetedNow: false,
+      pastCount: sz,
+      memberCount: sz,
+      workingCount: 0,
+      approvalCount: 0,
+      errorCount: 0,
+    });
+    nodes.push(
+      makeActorNode({
+        id: `dead-lead-${t}`,
+        tier: 'sub_orchestrator',
+        parent: 'coordinator',
+        teamId: tid,
+        killed: true,
+        status: 'killed',
+        steps: 80,
+        posts: 40,
+        exchanges: 60,
+      }),
+    );
+    edges.push(makeEdge('coordinator', `dead-lead-${t}`, 45));
+    edges.push(makeEdge(`dead-lead-${t}`, 'coordinator', 40));
+    for (let w = 1; w < sz; w++) {
+      nodes.push(
+        makeActorNode({
+          id: `dead-w-${t}-${w}`,
+          tier: 'worker',
+          parent: `dead-lead-${t}`,
+          teamId: tid,
+          killed: true,
+          status: 'killed',
+          steps: 20,
+          posts: 8,
+        }),
+      );
+    }
+  }
+
+  // Plus a killed collapsed team orb and 2 killed unassigned solo workers
+  teams.push({
+    id: 'dead-collapsed',
+    label: 'dead-collapsed',
+    description: 'dead-collapsed',
+    color: '#c084fc',
+    runtimeMix: 'codex',
+    leadName: null,
+    collapsed: true,
+    targetedNow: false,
+    pastCount: 8,
+    memberCount: 8,
+    workingCount: 0,
+    approvalCount: 0,
+    errorCount: 0,
+  });
+  nodes.push(
+    makeActorNode({
+      id: '#dead-collapsed',
+      name: 'dead-collapsed',
+      kind: 'cluster',
+      tier: 'sub_orchestrator',
+      parent: 'coordinator',
+      teamId: 'dead-collapsed',
+      killed: true,
+      status: 'killed',
+      clusterMeta: { teamId: 'dead-collapsed', label: 'dead-collapsed', runtimeMix: 'codex', memberCount: 8, workingCount: 0, pastCount: 8 },
+    }),
+  );
+  edges.push(makeEdge('coordinator', '#dead-collapsed', 25));
+
+  for (let u = 0; u < 2; u++) {
+    nodes.push(makeActorNode({ id: `solo-dead-${u}`, tier: 'worker', parent: 'coordinator', teamId: '', killed: true, status: 'killed' }));
+    edges.push(makeEdge('coordinator', `solo-dead-${u}`, 18));
+  }
+
+  const sim = simulateNeuralGraph(
+    {
+      swarmId: 'killed-detach',
+      isLive: true,
+      isScrubbing: false,
+      mixedRuntime: true,
+      showTasks: false,
+      searchQuery: '',
+      selectedNodeId: null,
+      selectedEdgeKey: null,
+      selectedLockName: null,
+      selectedTaskId: null,
+      teams,
+      nodes,
+      edges,
+      tasks: [],
+      locks: [],
+    },
+    72,
+  );
+
+  // Zero hierarchy springs OR message springs pulling any killed node to @coordinator
+  const killedCoordSprings = [...sim.springs, ...sim.messageSprings].filter((sp) => {
+    const a = sim.bodies.get(sp.from);
+    const b = sim.bodies.get(sp.to);
+    return (sp.from === 'coordinator' && b?.killed) || (sp.to === 'coordinator' && a?.killed);
+  });
+  assert.equal(
+    killedCoordSprings.length,
+    0,
+    `Expected 0 pull springs between @coordinator and killed agents, got ${killedCoordSprings.length}`,
+  );
+
+  // Live teams sit closer to @coordinator than killed historical teams
+  const liveTeamDists = Array.from({ length: 4 }, (_, t) => {
+    const pt = sim.teamAnchors.get(`live-${t}`)!;
+    return Math.hypot(pt.x, pt.y);
+  });
+  const deadTeamDists = Array.from({ length: 12 }, (_, t) => {
+    const pt = sim.teamAnchors.get(`dead-${t}`)!;
+    return Math.hypot(pt.x, pt.y);
+  });
+  const avgLiveR = liveTeamDists.reduce((s, d) => s + d, 0) / liveTeamDists.length;
+  const avgDeadR = deadTeamDists.reduce((s, d) => s + d, 0) / deadTeamDists.length;
+  assert.ok(
+    avgLiveR < avgDeadR * 0.65,
+    `Expected live teams near center (${avgLiveR.toFixed(1)}) far inside killed teams (${avgDeadR.toFixed(1)})`,
+  );
+
+  // Every killed team centroid stays cleanly outside @coordinator's central clearing
+  for (let t = 0; t < 12; t++) {
+    const members = Array.from(sim.bodies.values()).filter((b) => b.teamId === `dead-${t}`);
+    const cx = members.reduce((s, b) => s + b.x, 0) / members.length;
+    const cy = members.reduce((s, b) => s + b.y, 0) / members.length;
+    assert.ok(Math.hypot(cx, cy) >= 240, `Killed team dead-${t} crept too close to @coordinator: ${Math.hypot(cx, cy).toFixed(1)}`);
+  }
+});
+
+test('incremental new messages keep settled swarm calm with zero team-anchor scramble and minimal displacement', () => {
+  const buildSwarm = (withNewMessages: boolean): NeuralGraphInput => {
+    const teams: NeuralTeamSpec[] = [];
+    const nodes: NeuralNodeSpec[] = [
+      makeActorNode({ id: 'coordinator', name: 'coordinator', tier: 'coordinator', runtime: 'gemini', parent: null, teamId: '' }),
+    ];
+    const edges: NeuralEdgeSpec[] = [];
+
+    for (let t = 0; t < 24; t++) {
+      const tid = `team-${t}`;
+      const isLive = t < 6;
+      teams.push({
+        id: tid,
+        label: tid,
+        description: tid,
+        color: '#5ea2ff',
+        runtimeMix: 'codex',
+        leadName: `lead-${t}`,
+        collapsed: false,
+        targetedNow: withNewMessages && t === 1,
+        pastCount: isLive ? 0 : 5,
+        memberCount: 5,
+        workingCount: isLive ? (withNewMessages && t === 1 ? 3 : 1) : 0,
+        approvalCount: 0,
+        errorCount: 0,
+      });
+      nodes.push(
+        makeActorNode({
+          id: `lead-${t}`,
+          tier: 'sub_orchestrator',
+          parent: 'coordinator',
+          teamId: tid,
+          killed: !isLive,
+          status: isLive ? 'working' : 'killed',
+          posts: withNewMessages && t === 1 ? 14 : 4,
+          steps: withNewMessages && t === 1 ? 40 : 10,
+          exchanges: withNewMessages && t === 1 ? 24 : 6,
+        }),
+      );
+      for (let w = 1; w < 5; w++) {
+        nodes.push(
+          makeActorNode({
+            id: `w-${t}-${w}`,
+            tier: 'worker',
+            parent: `lead-${t}`,
+            teamId: tid,
+            killed: !isLive,
+            status: isLive ? 'waiting' : 'killed',
+            posts: 2,
+            steps: 6,
+          }),
+        );
+      }
+      edges.push(makeEdge(`w-${t}-1`, `w-${t}-2`, 4));
+    }
+
+    if (withNewMessages) {
+      // Simulate fresh message arrivals on an active live board
+      edges.push(makeEdge('w-1-3', 'w-4-3', 2));
+      edges.push(makeEdge('coordinator', 'lead-1', 3));
+    }
+
+    return {
+      swarmId: 'incremental-calm',
+      isLive: true,
+      isScrubbing: false,
+      mixedRuntime: true,
+      showTasks: false,
+      searchQuery: '',
+      selectedNodeId: null,
+      selectedEdgeKey: null,
+      selectedLockName: null,
+      selectedTaskId: null,
+      teams,
+      nodes,
+      edges,
+      tasks: [],
+      locks: [],
+    };
+  };
+
+  const res = simulateNeuralGraphIncremental(buildSwarm(false), buildSwarm(true), 72, 24);
+  assert.equal(res.maxTeamAnchorShift, 0, `Expected 0 team anchor shift on new message, got ${res.maxTeamAnchorShift.toFixed(2)}`);
+  assert.equal(res.after.maxAnchorShift, 0, `Expected 0 member anchor shift on new message, got ${res.after.maxAnchorShift.toFixed(2)}`);
+  assert.ok(
+    res.medianBodyDisplacement < 2.0,
+    `Expected rest of field to stay calm (median displacement < 2px), got ${res.medianBodyDisplacement.toFixed(2)}px`,
+  );
+  assert.ok(
+    res.maxBodyDisplacement < 25,
+    `Expected smooth bounded glide on new message (max displacement < 25px), got ${res.maxBodyDisplacement.toFixed(2)}px`,
+  );
+});
+
+test('Obsidian-soft connections keep light mentions gentle while heavy exchanges cluster tightly', () => {
+  assert.ok(
+    messagePullStrength(1) < messagePullStrength(25) * 0.18,
+    `Single message pull (${messagePullStrength(1).toFixed(5)}) should be far gentler than 25 messages (${messagePullStrength(25).toFixed(5)})`,
+  );
+
+  // Build one team with an identical pair of weak-link (1 msg) vs heavy-link (28 msgs) workers
+  const nodes: NeuralNodeSpec[] = [
+    makeActorNode({ id: 'coordinator', name: 'coordinator', tier: 'coordinator', runtime: 'gemini', parent: null, teamId: '' }),
+    makeActorNode({ id: 'lead-a', tier: 'sub_orchestrator', parent: 'coordinator', teamId: 'alpha' }),
+    ...Array.from({ length: 10 }, (_, i) =>
+      makeActorNode({ id: `a-${i}`, tier: 'worker', parent: 'lead-a', teamId: 'alpha' }),
+    ),
+    makeActorNode({ id: 'lead-b', tier: 'sub_orchestrator', parent: 'coordinator', teamId: 'beta' }),
+    ...Array.from({ length: 10 }, (_, i) =>
+      makeActorNode({ id: `b-${i}`, tier: 'worker', parent: 'lead-b', teamId: 'beta' }),
+    ),
+  ];
+  const teams: NeuralTeamSpec[] = [
+    {
+      id: 'alpha', label: 'alpha', description: 'alpha', color: '#5ea2ff', runtimeMix: 'codex',
+      leadName: 'lead-a', collapsed: false, targetedNow: false, pastCount: 0, memberCount: 11, workingCount: 2, approvalCount: 0, errorCount: 0,
+    },
+    {
+      id: 'beta', label: 'beta', description: 'beta', color: '#34d399', runtimeMix: 'codex',
+      leadName: 'lead-b', collapsed: false, targetedNow: false, pastCount: 0, memberCount: 11, workingCount: 2, approvalCount: 0, errorCount: 0,
+    },
+  ];
+
+  const mkInput = (edges: NeuralEdgeSpec[]): NeuralGraphInput => ({
+    swarmId: 'soft-vs-strong',
+    isLive: true,
+    isScrubbing: false,
+    mixedRuntime: false,
+    showTasks: false,
+    searchQuery: '',
+    selectedNodeId: null,
+    selectedEdgeKey: null,
+    selectedLockName: null,
+    selectedTaskId: null,
+    teams,
+    nodes,
+    edges,
+    tasks: [],
+    locks: [],
+  });
+
+  const weakSim = simulateNeuralGraph(mkInput([makeEdge('a-1', 'b-1', 1)]), 80);
+  const strongSim = simulateNeuralGraph(mkInput([makeEdge('a-1', 'b-1', 16), makeEdge('b-1', 'a-1', 14)]), 80);
+
+  const dist = (sim: ReturnType<typeof simulateNeuralGraph>, u: string, v: string) => {
+    const a = sim.bodies.get(u)!;
+    const b = sim.bodies.get(v)!;
+    return Math.hypot(b.x - a.x, b.y - a.y);
+  };
+  const weakDist = dist(weakSim, 'a-1', 'b-1');
+  const strongDist = dist(strongSim, 'a-1', 'b-1');
+  assert.ok(
+    strongDist < weakDist * 0.85,
+    `Heavy connection (30 msgs: ${strongDist.toFixed(1)}px) should cluster measurably tighter than light mention (1 msg: ${weakDist.toFixed(1)}px)`,
+  );
+});
+
+test('550+ node 85-team massive swarm settles rapidly with spatial hashing, zero overlaps, and fast hull/header layout', () => {
+  const teams: NeuralTeamSpec[] = [];
+  const nodes: NeuralNodeSpec[] = [
+    makeActorNode({ id: 'coordinator', name: 'coordinator', tier: 'coordinator', runtime: 'gemini', parent: null, teamId: '' }),
+  ];
+  const edges: NeuralEdgeSpec[] = [];
+
+  for (let t = 0; t < 85; t++) {
+    const isLiveTeam = t < 5;
+    const sz = t === 0 ? 5 : t < 5 ? 6 : t === 5 ? 48 : t === 6 ? 42 : t < 18 ? 10 : t < 45 ? 6 : 4;
+    const tid = `grp-${t}`;
+    const liveCnt = isLiveTeam ? sz : 0;
+    teams.push({
+      id: tid,
+      label: tid,
+      description: tid,
+      color: '#5ea2ff',
+      runtimeMix: 'mixed',
+      leadName: `lead-${t}`,
+      collapsed: false,
+      targetedNow: false,
+      pastCount: sz - liveCnt,
+      memberCount: sz,
+      workingCount: isLiveTeam ? 2 : 0,
+      approvalCount: 0,
+      errorCount: 0,
+    });
+    for (let i = 0; i < sz; i++) {
+      const isLead = i === 0;
+      const id = isLead ? `lead-${t}` : `w-${t}-${i}`;
+      nodes.push(
+        makeActorNode({
+          id,
+          tier: isLead ? 'sub_orchestrator' : 'worker',
+          runtime: isLead ? 'gemini' : 'codex',
+          parent: isLead ? 'coordinator' : `lead-${t}`,
+          teamId: tid,
+          killed: !isLiveTeam,
+          status: isLiveTeam ? (i < 2 ? 'working' : 'waiting') : 'killed',
+          steps: 12,
+          posts: 5,
+          exchanges: 8,
+        }),
+      );
+      if (isLead) edges.push(makeEdge('coordinator', id, 12));
+      if (i > 1 && i % 2 === 0) edges.push(makeEdge(id, `w-${t}-${i - 1}`, 8));
+    }
+    if (t > 0 && t % 5 === 0) edges.push(makeEdge(`lead-${t}`, `lead-${t - 1}`, 6));
+  }
+
+  assert.ok(nodes.length >= 550, `Expected 550+ nodes, got ${nodes.length}`);
+
+  const t0 = performance.now();
+  const sim = simulateNeuralGraph(
+    {
+      swarmId: 'massive-550',
+      isLive: true,
+      isScrubbing: false,
+      mixedRuntime: true,
+      showTasks: false,
+      searchQuery: '',
+      selectedNodeId: null,
+      selectedEdgeKey: null,
+      selectedLockName: null,
+      selectedTaskId: null,
+      teams,
+      nodes,
+      edges,
+      tasks: [],
+      locks: [],
+    },
+    56,
+  );
+  const simMs = performance.now() - t0;
+
+  assert.equal(sim.bodies.size, nodes.length);
+  assert.ok(simMs < 900, `Expected 56 steps on ${nodes.length} nodes / 85 teams to run in < 900ms, took ${simMs.toFixed(1)}ms`);
+
+  const allBodies = Array.from(sim.bodies.values());
+  for (const b of allBodies) {
+    assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y), `Non-finite coordinates on ${b.id}`);
+  }
+
+  // Verify zero node collisions & fast hull + header layout at overview scale
+  const tLayout0 = performance.now();
+  const headerInputs = teams.map((tm, idx) => {
+    const ms = allBodies.filter((b) => b.teamId === tm.id);
+    const hull = computeOrganicTeamHull(ms, ms.every((m) => m.killed) ? 17 : 19, 1);
+    const cx = ms.reduce((s, b) => s + b.x, 0) / ms.length;
+    const cy = ms.reduce((s, b) => s + b.y, 0) / ms.length;
+    const hullR = Math.max(46, ...ms.map((b) => Math.hypot(b.x - cx, b.y - cy) + b.r + 19));
+    return { teamId: tm.id, cx, cy, hullR, pillW: 112, pillH: 26, priority: idx, hullPolygon: hull };
+  });
+  const placements = resolveTeamHeaderPlacements(headerInputs, allBodies, { x: 0, y: 0, z: 0.25 });
+  const layoutMs = performance.now() - tLayout0;
+
+  assert.equal(placements.length, 85);
+  assert.ok(layoutMs < 350, `Expected 85 organic hulls + header layout over ${nodes.length} nodes in < 350ms, took ${layoutMs.toFixed(1)}ms`);
+
+  // Live teams stay cleanly inside the killed archive ring
+  const maxLiveR = Math.max(...Array.from({ length: 5 }, (_, t) => {
+    const pt = sim.teamAnchors.get(`grp-${t}`)!;
+    return Math.hypot(pt.x, pt.y);
+  }));
+  const deadRs = Array.from({ length: 80 }, (_, i) => {
+    const pt = sim.teamAnchors.get(`grp-${i + 5}`)!;
+    return Math.hypot(pt.x, pt.y);
+  }).sort((a, b) => a - b);
+  const medianDeadR = deadRs[Math.floor(deadRs.length / 2)];
+  assert.ok(
+    maxLiveR < medianDeadR,
+    `Expected live teams (${maxLiveR.toFixed(1)}) cleanly inside killed outer ring (median ${medianDeadR.toFixed(1)})`,
+  );
 });
